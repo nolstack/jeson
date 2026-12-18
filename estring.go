@@ -225,9 +225,57 @@ func appendEscaped(dst []byte, s string, from int, html bool) []byte {
 	return append(dst, '"')
 }
 
+// plainScalar reports whether src is a short scalar that is certainly valid
+// and is written out unchanged under every escaping rule: a string of plain
+// ASCII without quotes, backslashes or the characters HTML escaping touches, a
+// literal, or an integer. Marshalers return such values all the time. A false
+// result says nothing about src.
+func plainScalar(src []byte) bool {
+	n := len(src)
+	if n < 1 || n > 64 {
+		return false
+	}
+	switch c := src[0]; {
+	case c == '"':
+		if n < 2 || src[n-1] != '"' {
+			return false
+		}
+		for _, c := range src[1 : n-1] {
+			if c >= utf8.RuneSelf || !htmlSafe[c] {
+				return false
+			}
+		}
+		return true
+	case c == 't':
+		return string(src) == "true"
+	case c == 'f':
+		return string(src) == "false"
+	case c == 'n':
+		return string(src) == "null"
+	case c == '-' || c-'0' <= 9:
+		digits := src
+		if c == '-' {
+			digits = src[1:]
+		}
+		if len(digits) == 0 || len(digits) > 1 && digits[0] == '0' {
+			return false
+		}
+		for _, c := range digits {
+			if c-'0' > 9 {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // appendCompact appends src, which must be one valid JSON value, without
 // insignificant whitespace. It reports false if src is not valid JSON.
 func appendCompact(dst, src []byte, html, separators bool) ([]byte, bool) {
+	if plainScalar(src) {
+		return append(dst, src...), true
+	}
 	// An object or array is validated and copied in the same pass: the scan
 	// flushes its input at each stretch of whitespace and at each string
 	// that needs escaping, so input that is already compact is copied in
