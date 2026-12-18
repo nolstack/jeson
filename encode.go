@@ -140,13 +140,31 @@ func Marshal(v any) ([]byte, error) {
 	}
 
 	e := encoder{html: true}
-	b, ok := e.iface(make([]byte, 0, last), v)
+	b := make([]byte, 0, last)
+	var ok bool
+	// A pointer to a plain struct, the usual argument, is recognised before
+	// anything else is tried.
+	var n *enode
+	data := (*eface)(unsafe.Pointer(&v)).data
+	if typ != nil && data != nil {
+		n = elookup(typ, v)
+	}
+	if n != nil && n.plainPtr {
+		e.depth = 1
+		b, ok = e.structure(b, n.elem, data, true)
+	} else {
+		b, ok = e.iface(b, v)
+	}
 	e.release(ok)
 	if !ok {
 		// Unsupported types, NaN, cycles and failing marshalers: let
 		// encoding/json produce the exact error.
 		encodeFallbacks.Add(1)
 		return json.Marshal(v)
+	}
+	if len(b) == last && cap(b) <= 2*last+512 {
+		// As long as last time and in a buffer of the right size.
+		return b, nil
 	}
 	return fitOutput(b, hint, last), nil
 }
