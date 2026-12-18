@@ -136,10 +136,23 @@ func byteMask(n int) uint64 {
 	return 1<<(8*n) - 1
 }
 
-const maxShapes = 4
+const maxShapes = 8
 
 // blockBytes caps the size of one block of pointed-to values.
 const blockBytes = 2048
+
+// same reports whether two layouts expect the same bytes around their values.
+func (sh *shape) same(other *shape) bool {
+	if len(sh.entries) != len(other.entries) || sh.tail != other.tail {
+		return false
+	}
+	for i := range sh.entries {
+		if sh.entries[i].pre != other.entries[i].pre {
+			return false
+		}
+	}
+	return true
+}
 
 // remember publishes fresh. It replaces old when fresh covers more keys, or is
 // added as another layout when old is nil.
@@ -157,6 +170,8 @@ func (n *node) remember(old, fresh *shape) {
 		}
 		list[i] = fresh
 	case old != nil:
+		return
+	case slices.ContainsFunc(list, fresh.same):
 		return
 	case len(list) < maxShapes:
 		list = append(list, fresh)

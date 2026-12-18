@@ -79,7 +79,14 @@ func (d *decoder) object(n *node, p unsafe.Pointer, i int) (int, error) {
 				}
 				j := resync(entries, k, s, i)
 				if j < 0 {
-					break
+					// Objects of one type that start alike and then
+					// differ, as tagged unions do: another layout may
+					// go on from here.
+					alt := n.alike(sh, k, s, i)
+					if alt == nil {
+						break
+					}
+					sh, entries, j = alt, alt.entries, k
 				}
 				k, e = j, &entries[j]
 			}
@@ -95,6 +102,22 @@ func (d *decoder) object(n *node, p unsafe.Pointer, i int) (int, error) {
 		}
 	}
 	return d.objectSlow(n, p, sh, k, i)
+}
+
+// alike returns a layout other than cur whose entry k matches the input at
+// i, and makes it the one tried first next time.
+func (n *node) alike(cur *shape, k int, s string, i int) *shape {
+	list := n.shapes.Load()
+	if list == nil {
+		return nil
+	}
+	for idx, c := range *list {
+		if c != cur && k < len(c.entries) && c.entries[k].at(s, i) {
+			n.hot.Store(int32(idx))
+			return c
+		}
+	}
+	return nil
 }
 
 // at reports whether the input continues with this entry's bytes at i.
@@ -151,7 +174,15 @@ func (d *decoder) objectSlow(n *node, p unsafe.Pointer, sh *shape, k, i int) (in
 		if s[i] == '}' {
 			if learn && len(rec) > 0 {
 				tail := strings.Clone(s[gap : i+1])
-				n.remember(sh, &shape{entries: rec, tail: tail, plainTail: tail == "}"})
+				// A layout that ran to its end and was followed by more
+				// keys is replaced by the longer one. One that was left
+				// midway stays: this object is laid out differently, and
+				// is remembered beside it.
+				old := sh
+				if sh != nil && k < len(sh.entries) {
+					old = nil
+				}
+				n.remember(old, &shape{entries: rec, tail: tail, plainTail: tail == "}"})
 			}
 			d.depth--
 			return i + 1, nil
