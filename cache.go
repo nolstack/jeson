@@ -1,7 +1,6 @@
 package jeson
 
 import (
-	"strconv"
 	"sync/atomic"
 	"unsafe"
 )
@@ -44,8 +43,8 @@ const digitPairs = "00010203040506070809" +
 	"80818283848586878889" +
 	"90919293949596979899"
 
-// appendUint and appendInt write one- and two-digit numbers directly and
-// leave the rest to strconv.
+// appendUint appends u in decimal. One- and two-digit numbers are written
+// directly; longer ones are built two digits at a time from the right.
 func appendUint(b []byte, u uint64) []byte {
 	if u < 10 {
 		return append(b, byte('0'+u))
@@ -53,12 +52,29 @@ func appendUint(b []byte, u uint64) []byte {
 	if u < 100 {
 		return append(b, digitPairs[u*2], digitPairs[u*2+1])
 	}
-	return strconv.AppendUint(b, u, 10)
+	var buf [20]byte
+	i := len(buf)
+	for u >= 100 {
+		q := u / 100
+		r := (u - q*100) * 2
+		i -= 2
+		buf[i], buf[i+1] = digitPairs[r], digitPairs[r+1]
+		u = q
+	}
+	if u >= 10 {
+		i -= 2
+		buf[i], buf[i+1] = digitPairs[u*2], digitPairs[u*2+1]
+	} else {
+		i--
+		buf[i] = byte('0' + u)
+	}
+	return append(b, buf[i:]...)
 }
 
 func appendInt(b []byte, v int64) []byte {
 	if v >= 0 {
 		return appendUint(b, uint64(v))
 	}
-	return strconv.AppendInt(b, v, 10)
+	// Negating as unsigned also covers the smallest int64.
+	return appendUint(append(b, '-'), -uint64(v))
 }

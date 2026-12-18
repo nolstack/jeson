@@ -322,6 +322,42 @@ func TestFloatDecimals(t *testing.T) {
 
 // TestIntegerDigits decodes integers of every length, valid and not, as both
 // signed and unsigned, and compares with encoding/json.
+// TestIntegerOutput checks the integer writer over every length, at the
+// powers of ten and at the limits of the types.
+func TestIntegerOutput(t *testing.T) {
+	check := func(u uint64) {
+		t.Helper()
+		if got, _ := jeson.Marshal(u); string(got) != strconv.FormatUint(u, 10) {
+			t.Fatalf("uint64 %d: got %s", u, got)
+		}
+		i := int64(u)
+		if got, _ := jeson.Marshal(i); string(got) != strconv.FormatInt(i, 10) {
+			t.Fatalf("int64 %d: got %s", i, got)
+		}
+		if got, _ := jeson.Marshal(-i); string(got) != strconv.FormatInt(-i, 10) {
+			t.Fatalf("int64 %d: got %s", -i, got)
+		}
+	}
+	for p := uint64(1); ; p *= 10 {
+		for _, d := range []uint64{0, 1, 2, 9, 10, 11, 99, 100} {
+			check(p - d)
+			check(p + d)
+		}
+		if p > math.MaxUint64/10 {
+			break
+		}
+	}
+	for _, u := range []uint64{0, math.MaxInt64, math.MaxInt64 + 1, math.MaxUint64, math.MaxUint32, 1 << 53} {
+		check(u)
+		check(u - 1)
+		check(u + 1)
+	}
+	rng := rand.New(rand.NewPCG(5, 6))
+	for range 200_000 {
+		check(rng.Uint64() >> rng.IntN(64))
+	}
+}
+
 func TestIntegerDigits(t *testing.T) {
 	rng := rand.New(rand.NewPCG(3, 4))
 	for range 300_000 {
