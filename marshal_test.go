@@ -728,7 +728,7 @@ func TestStringEveryByte(t *testing.T) {
 		S string
 		M map[string]int
 	}
-	for _, n := range []int{1, 3, 4, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 47, 48, 49} {
+	for _, n := range []int{1, 3, 4, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81, 129} {
 		base := []byte(strings.Repeat("a", n))
 		for pos := range n {
 			for c := 0; c < 256; c++ {

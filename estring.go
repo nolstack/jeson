@@ -125,10 +125,20 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 		i := 0
 		if html {
 			orQA, isQA, orLB, isLB := k.orQA, k.isQA, k.orLB, k.isLB
-			for ; i+16 <= n; i += 16 {
-				w, v := load64(s, i), load64(s, i+8)
-				m |= (((w | orQA) ^ isQA) - one) | (((w | orLB) ^ isLB) - one) | (w - ctl) | w
-				m |= (((v | orQA) ^ isQA) - one) | (((v | orLB) ^ isLB) - one) | (v - ctl) | v
+			for i+16 <= n {
+				// The marks are looked at every sixty-four bytes, so
+				// that a long string that needs escaping is not read
+				// to its end first.
+				from, stop := i, min(i+64, n-15)
+				for ; i < stop; i += 16 {
+					w, v := load64(s, i), load64(s, i+8)
+					m |= (((w | orQA) ^ isQA) - one) | (((w | orLB) ^ isLB) - one) | (w - ctl) | w
+					m |= (((v | orQA) ^ isQA) - one) | (((v | orLB) ^ isLB) - one) | (v - ctl) | v
+				}
+				if m&k.high != 0 {
+					copy(out, s[:from])
+					return appendEscaped(dst[:off+from], s, from, html)
+				}
 			}
 			// What is left is under sixteen bytes: the two words that
 			// end the string cover it, overlapping what was tested.
@@ -138,10 +148,17 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 			}
 		} else {
 			quo, bsl := k.quo, k.bsl
-			for ; i+16 <= n; i += 16 {
-				w, v := load64(s, i), load64(s, i+8)
-				m |= ((w ^ quo) - one) | ((w ^ bsl) - one) | (w - ctl) | w
-				m |= ((v ^ quo) - one) | ((v ^ bsl) - one) | (v - ctl) | v
+			for i+16 <= n {
+				from, stop := i, min(i+64, n-15)
+				for ; i < stop; i += 16 {
+					w, v := load64(s, i), load64(s, i+8)
+					m |= ((w ^ quo) - one) | ((w ^ bsl) - one) | (w - ctl) | w
+					m |= ((v ^ quo) - one) | ((v ^ bsl) - one) | (v - ctl) | v
+				}
+				if m&k.high != 0 {
+					copy(out, s[:from])
+					return appendEscaped(dst[:off+from], s, from, html)
+				}
 			}
 			for j := n - 16; j < n; j += 8 {
 				w := load64(s, j)
@@ -153,7 +170,9 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 			out[n] = '"'
 			return dst[:off+n+1]
 		}
-		return appendEscaped(dst[:off], s, 0, html)
+		// Everything before i was found clean.
+		copy(out, s[:i])
+		return appendEscaped(dst[:off+i], s, i, html)
 	}
 	i := 0
 	for ; i+8 <= n; i += 8 {
