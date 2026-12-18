@@ -52,6 +52,18 @@ func init() {
 //
 // They are two functions so that each is small enough to be inlined into the
 // loops that test a word at a time.
+// swar holds the constants of those tests as variables, for loops that are
+// better off loading them once than having them rebuilt on every pass.
+var swar = struct {
+	one, high, ctl, bsl, quo uint64
+	orQA, isQA, orLG, isLG   uint64
+	orLB, isLB               uint64 // '<', '>' and '\\' at once, and a few more
+}{
+	one: lsb, high: msb, ctl: lsb * 0x20, bsl: lsb * '\\', quo: lsb * '"',
+	orQA: lsb * 0x04, isQA: lsb * '&', orLG: lsb * 0x02, isLG: lsb * '>',
+	orLB: lsb * 0x62, isLB: lsb * 0x7E,
+}
+
 func dirtyPlain(w uint64) uint64 {
 	b := w ^ (lsb * '\\')
 	q := w ^ (lsb * '"')
@@ -86,8 +98,8 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 	if n >= 8 {
 		// Eight to sixteen bytes are two words, overlapping unless there
 		// are sixteen: one test, two stores. Anything longer is tested
-		// whole first, the marks of every word gathered into one, and then
-		// copied in a single piece.
+		// whole first, two words at a time with the marks of all of them
+		// gathered into one, and then copied in a single piece.
 		var m uint64
 		if n <= 16 {
 			w0, w1 := load64(s, 0), load64(s, n-8)
@@ -104,19 +116,39 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 			}
 			return appendEscaped(dst[:off], s, 0, html)
 		}
+		// A leaner form of the tests in dirtyHTML and dirtyPlain, which may
+		// also mark '^', '|' and '~': a string holding one of those is then
+		// only sent the long way round for nothing. The constants are read
+		// from variables once so that the loop keeps them in registers.
+		k := &swar
+		one, ctl := k.one, k.ctl
 		i := 0
 		if html {
-			for ; i+8 <= n; i += 8 {
-				m |= dirtyHTML(load64(s, i))
+			orQA, isQA, orLB, isLB := k.orQA, k.isQA, k.orLB, k.isLB
+			for ; i+16 <= n; i += 16 {
+				w, v := load64(s, i), load64(s, i+8)
+				m |= (((w | orQA) ^ isQA) - one) | (((w | orLB) ^ isLB) - one) | (w - ctl) | w
+				m |= (((v | orQA) ^ isQA) - one) | (((v | orLB) ^ isLB) - one) | (v - ctl) | v
 			}
-			m |= dirtyHTML(load64(s, n-8))
+			// What is left is under sixteen bytes: the two words that
+			// end the string cover it, overlapping what was tested.
+			for j := n - 16; j < n; j += 8 {
+				w := load64(s, j)
+				m |= (((w | orQA) ^ isQA) - one) | (((w | orLB) ^ isLB) - one) | (w - ctl) | w
+			}
 		} else {
-			for ; i+8 <= n; i += 8 {
-				m |= dirtyPlain(load64(s, i))
+			quo, bsl := k.quo, k.bsl
+			for ; i+16 <= n; i += 16 {
+				w, v := load64(s, i), load64(s, i+8)
+				m |= ((w ^ quo) - one) | ((w ^ bsl) - one) | (w - ctl) | w
+				m |= ((v ^ quo) - one) | ((v ^ bsl) - one) | (v - ctl) | v
 			}
-			m |= dirtyPlain(load64(s, n-8))
+			for j := n - 16; j < n; j += 8 {
+				w := load64(s, j)
+				m |= ((w ^ quo) - one) | ((w ^ bsl) - one) | (w - ctl) | w
+			}
 		}
-		if m == 0 {
+		if m&k.high == 0 {
 			copy(out, s)
 			out[n] = '"'
 			return dst[:off+n+1]
@@ -221,26 +253,14 @@ func appendEscaped(dst []byte, s string, from int, html bool) []byte {
 				dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
 				i++
 			case escWide:
-				// Well-formed two- and three-byte characters, which is
-				// what text outside ASCII mostly consists of, are checked
-				// and copied here; the rest takes the general decoder.
-				if c >= 0xC2 && c <= 0xDF && i+1 < len(s) && s[i+1]&0xC0 == 0x80 {
-					dst = append(dst, c, s[i+1])
-					i += 2
+				// Text outside ASCII is mostly runs of well-formed two-
+				// and three-byte characters: such a run is checked here
+				// and copied in one piece. Whatever ends it and is not
+				// ASCII takes the general decoder.
+				if j := wideRun(s, i); j > i {
+					dst = append(dst, s[i:j]...)
+					i = j
 					continue
-				}
-				if c >= 0xE0 && c <= 0xEF && i+2 < len(s) {
-					c1, c2 := s[i+1], s[i+2]
-					// E0 must not encode what fits two bytes, ED must
-					// not encode a surrogate, and E2 80 A8/A9 are the
-					// separators escaped below.
-					if c1&0xC0 == 0x80 && c2&0xC0 == 0x80 &&
-						(c != 0xE0 || c1 >= 0xA0) && (c != 0xED || c1 < 0xA0) &&
-						(c != 0xE2 || c1 != 0x80 || c2&^1 != 0xA8) {
-						dst = append(dst, c, c1, c2)
-						i += 3
-						continue
-					}
 				}
 				r, size := utf8.DecodeRuneInString(s[i:])
 				switch {
@@ -269,6 +289,34 @@ func appendEscaped(dst []byte, s string, from int, html bool) []byte {
 		}
 	}
 	return append(dst, '"')
+}
+
+// wideRun returns the end of the run of well-formed two- and three-byte
+// characters that starts at s[i], leaving out U+2028 and U+2029, which are
+// escaped.
+func wideRun(s string, i int) int {
+	for i+1 < len(s) {
+		c, c1 := s[i], s[i+1]
+		if c1&0xC0 != 0x80 {
+			break
+		}
+		if c >= 0xC2 && c <= 0xDF {
+			i += 2
+			continue
+		}
+		if c < 0xE0 || c > 0xEF || i+2 >= len(s) {
+			break
+		}
+		c2 := s[i+2]
+		// E0 must not encode what fits two bytes, ED must not encode a
+		// surrogate, and E2 80 A8/A9 are the two separators.
+		if c2&0xC0 != 0x80 || c == 0xE0 && c1 < 0xA0 || c == 0xED && c1 >= 0xA0 ||
+			c == 0xE2 && c1 == 0x80 && c2&^1 == 0xA8 {
+			break
+		}
+		i += 3
+	}
+	return i
 }
 
 // escapes says how each byte is written inside a JSON string: as it is, as

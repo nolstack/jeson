@@ -707,7 +707,9 @@ func TestStringEncodings(t *testing.T) {
 		for _, c1 := range edges {
 			for _, c2 := range edges {
 				seq := string([]byte{byte(lead), c1, c2})
-				for _, s := range []string{seq, "ab" + seq + "cdefghijkl", "abcdefghijkl" + seq, seq + seq + "x", seq[:2], "abcdefgh" + seq[:1]} {
+				long := strings.Repeat("x", 21)
+				for _, s := range []string{seq, "ab" + seq + "cdefghijkl", "abcdefghijkl" + seq, seq + seq + "x", seq[:2], "abcdefgh" + seq[:1],
+					long + seq + "yyyyyyyy", seq + long, long + seq, long + seq + seq + seq[:2], "日本" + seq + "語のテキスト"} {
 					want, _ := json.Marshal(s)
 					if got, _ := jeson.Marshal(s); string(got) != string(want) {
 						t.Fatalf("%q:\nwant %s\ngot  %s", s, want, got)
@@ -717,6 +719,29 @@ func TestStringEncodings(t *testing.T) {
 		}
 	}
 	checkMarshal(t, "日本語のテキスト、ひらがな、カタカナ。Ünïcödé ελληνικά кириллица \u2028\u2029 😀 \xed\xa0\x80")
+}
+
+// TestStringEveryByte puts every byte at every position of strings of the
+// lengths at which the string writer changes its way of working.
+func TestStringEveryByte(t *testing.T) {
+	type both struct {
+		S string
+		M map[string]int
+	}
+	for _, n := range []int{1, 3, 4, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 47, 48, 49} {
+		base := []byte(strings.Repeat("a", n))
+		for pos := range n {
+			for c := 0; c < 256; c++ {
+				base[pos] = byte(c)
+				s := string(base)
+				want, _ := json.Marshal(both{s, map[string]int{s: 1}})
+				if got, _ := jeson.Marshal(both{s, map[string]int{s: 1}}); string(got) != string(want) {
+					t.Fatalf("byte %#x at %d of %d:\nwant %s\ngot  %s", c, pos, n, want, got)
+				}
+			}
+			base[pos] = 'a'
+		}
+	}
 }
 
 func FuzzMarshalScalars(f *testing.F) {
