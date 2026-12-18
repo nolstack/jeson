@@ -6,5 +6,19 @@ func Fallbacks() int64 { return fallbacks.Load() }
 // WordMapsOK reports whether the direct map iteration passed its startup check.
 func WordMapsOK() bool { return wordMapsOK }
 
+// FrameEnd feeds s to the stream framing scanner step bytes at a time and
+// reports where it sees the value close, or -1 if it does not.
+func FrameEnd(s string, step int) int {
+	var f frame
+	for n := min(step, len(s)); ; n = min(n+step, len(s)) {
+		if f.advance(s[:n], 0) {
+			return f.off
+		}
+		if n == len(s) {
+			return -1
+		}
+	}
+}
+
 // EncodeFallbacks reports how many Marshal calls were answered by encoding/json.
 func EncodeFallbacks() int64 { return encodeFallbacks.Load() }

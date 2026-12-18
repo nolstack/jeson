@@ -336,6 +336,71 @@ func TestEncoderOracle(t *testing.T) {
 	}
 }
 
+// frameEnd is the plain form of the framing scan: brackets outside strings,
+// one byte at a time.
+func frameEnd(s string) int {
+	depth, inStr, esc := 0, false, false
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case esc:
+			esc = false
+		case inStr:
+			if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				inStr = false
+			}
+		case c == '"':
+			inStr = true
+		case c == '{' || c == '[':
+			depth++
+		case c == '}' || c == ']':
+			if depth--; depth <= 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
+}
+
+func checkFrame(t *testing.T, s string) {
+	t.Helper()
+	want := frameEnd(s)
+	for _, step := range []int{1, 3, 8, 13, 64, 1 << 20} {
+		if got := jeson.FrameEnd(s, step); got != want {
+			t.Fatalf("frame of %q in steps of %d: got %d, want %d", s, step, got, want)
+		}
+	}
+}
+
+func TestFrame(t *testing.T) {
+	for _, in := range streamInputs() {
+		checkFrame(t, in)
+	}
+	for _, in := range []string{
+		`{"a":"#\"#","b":["]","}",{"c":"\\"}],"d":"\\\""}`,
+		`["\"#\"#\"#\"#", "########", "\\\\\\\\\\\\\\\"]"]`,
+		`{"k":"` + strings.Repeat(`"#`, 40) + `}`,
+		`[[[[[[[[[[]]]]]]]]]] tail`,
+		`{"é":"日本語]}","x":[1,2,{"y":"}"}]}{"next":1}`,
+		`[` + strings.Repeat(`{"a":[1,2,3],"b":"x]y"},`, 50) + `0]`,
+	} {
+		checkFrame(t, in)
+	}
+}
+
+func FuzzFrame(f *testing.F) {
+	for _, in := range streamInputs() {
+		if len(in) < 400 {
+			f.Add([]byte(in))
+		}
+	}
+	f.Add([]byte(`{"a":"#\"#","b":["]","}",{"c":"\\"}]}`))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		checkFrame(t, string(data))
+	})
+}
+
 func FuzzDecoder(f *testing.F) {
 	for _, in := range streamInputs() {
 		if len(in) < 400 {

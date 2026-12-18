@@ -119,6 +119,13 @@ func (dec *Decoder) Decode(v any) error {
 			f := &dec.frame
 			if origin := dec.scanned + int64(start); f.origin != origin || !f.active {
 				*f = frame{origin: origin, active: true}
+				// Values of this type have been about this long before.
+				// Until this one is, it is neither decoded early, which
+				// would fail, nor checked over while it arrives.
+				if usual := int(dec.hint.Load()); len(dec.buf)-start < usual && dec.rerr == nil {
+					f.tried = true
+					f.usual = usual + usual/8 + 64
+				}
 			}
 
 			// An object or array that already took one failed attempt is
@@ -143,7 +150,9 @@ func (dec *Decoder) Decode(v any) error {
 					// a time does not make the checks quadratic.
 					f.check = size + 1
 					if size >= 256 {
-						f.check = 2 * size
+						// Nor is it checked again before it is as long
+						// as values of its type usually are.
+						f.check = max(2*size, f.usual)
 					}
 				}
 				dec.refill()
@@ -160,11 +169,12 @@ func (dec *Decoder) Decode(v any) error {
 				dec.scanp = end
 				f.active = false
 				// Remember the size: up at once, down gradually.
-				if size, last := uint32(min(end-start, 1<<20)), dec.hint.Load(); size > last {
+				if size, last := uint32(min(end-start, 1<<30)), dec.hint.Load(); size > last {
 					dec.hint.Store(size)
 				} else if size < last {
 					dec.hint.Store(last - (last-size+7)/8)
 				}
+				dec.drained()
 				return nil
 			}
 		}
@@ -176,6 +186,7 @@ func (dec *Decoder) Decode(v any) error {
 			dec.scanp = end
 			dec.frame.active = false
 			err := Unmarshal(dec.buf[start:end:end], v)
+			dec.drained()
 			if te, ok := err.(*json.UnmarshalTypeError); ok && stdStream.spaceInOffset && start > before {
 				shifted := *te
 				shifted.Offset += int64(start - before)
@@ -205,52 +216,101 @@ type frame struct {
 	inStr  bool
 	esc    bool // the last byte scanned was a backslash inside a string
 	check  int  // buffered size at which to validate next
+	usual  int  // how long values of this type have been, if this one is still shorter
 }
 
 // advance scans the bytes of the value at s[start:] that it has not seen yet,
 // tracking only brackets and strings, and reports whether the value has
 // closed. It does not validate; the decoder does that once the value is whole.
+//
+// Eight bytes are taken at a time. Which of them lie inside a string follows
+// from the parity of the quotes before each, which one multiplication gives
+// for all eight; brackets outside strings are then counted. A word holding a
+// backslash, or one in which the value could close, is walked byte by byte.
 func (f *frame) advance(s string, start int) bool {
 	i := start + f.off
-	for i < len(s) {
-		if f.inStr {
-			if f.esc {
-				f.esc = false
-				i++
-				continue
+	for i+8 <= len(s) {
+		w := load64(s, i)
+		b := w ^ (lsb * '\\')
+		if f.esc || (b-lsb)&^b&msb != 0 {
+			if f.walk(s, i, i+8, start) {
+				return true
 			}
-			j := quoteOrBackslash(s, i)
-			if j >= len(s) {
-				i = j
-				break
-			}
-			if s[j] == '\\' {
-				f.esc = true
-			} else {
-				f.inStr = false
-			}
-			i = j + 1
+			i += 8
 			continue
 		}
-		j := nextStructural(s, i)
-		if j >= len(s) {
-			i = j
-			break
+		q := exactZero(w ^ (lsb * '"'))
+		// The low bit of byte k is the parity of the quotes in bytes 0..k.
+		parity := (q >> 7) * lsb
+		// All four brackets become 0x79 once bit 5 is set and bits 1 and 2
+		// are cleared; this test may also fire on a few other bytes.
+		if t := (w|lsb*0x20)&(lsb*0xF9) ^ (lsb * 0x79); (t-lsb)&^t&msb != 0 {
+			folded := w | lsb*0x20
+			opens := exactZero(folded ^ (lsb * '{'))
+			closes := exactZero(folded ^ (lsb * '}'))
+			inside := parity << 7 & msb
+			if f.inStr {
+				inside ^= msb
+			}
+			opens, closes = opens&^inside, closes&^inside
+			if closes != 0 {
+				n := bits.OnesCount64(closes)
+				if f.depth <= n {
+					// The value may close in this word.
+					if f.walk(s, i, i+8, start) {
+						return true
+					}
+					i += 8
+					continue
+				}
+				f.depth -= n
+			}
+			f.depth += bits.OnesCount64(opens)
 		}
-		switch s[j] {
-		case '"':
+		if parity>>56&1 != 0 {
+			f.inStr = !f.inStr
+		}
+		i += 8
+	}
+	if f.walk(s, i, len(s), start) {
+		return true
+	}
+	f.off = len(s) - start
+	return false
+}
+
+// exactZero marks, in bit 7 of each byte, the bytes of w that are zero, with
+// no false marks.
+func exactZero(w uint64) uint64 {
+	const low7 = lsb * 0x7F
+	return ^((w&low7 + low7) | w) & msb
+}
+
+// walk follows s[i:end] a byte at a time and reports whether the value closes
+// there, in which case f.off is set to just past its closing bracket.
+func (f *frame) walk(s string, i, end, start int) bool {
+	for ; i < end; i++ {
+		c := s[i]
+		switch {
+		case f.esc:
+			f.esc = false
+		case f.inStr:
+			if c == '\\' {
+				f.esc = true
+			} else if c == '"' {
+				f.inStr = false
+			}
+		case c == '"':
 			f.inStr = true
-		case '{', '[':
+		case c == '{' || c == '[':
 			f.depth++
-		case '}', ']':
+		case c == '}' || c == ']':
 			if f.depth--; f.depth <= 0 {
-				f.off = j + 1 - start
+				f.off = i + 1 - start
 				return true
 			}
 		}
-		i = j + 1
 	}
-	f.off = i - start
 	return false
 }
 
@@ -267,31 +327,6 @@ func quoteOrBackslash(s string, i int) int {
 		i += 8
 	}
 	for i < len(s) && s[i] != '"' && s[i] != '\\' {
-		i++
-	}
-	return i
-}
-
-// nextStructural returns the index of the first quote or bracket at or after
-// i, or len(s). It may also stop on 'Y', 'y', '_' or DEL, which callers step
-// over.
-func nextStructural(s string, i int) int {
-	for i+8 <= len(s) {
-		w := load64(s, i)
-		q := w ^ (lsb * '"')
-		// The four brackets are 0x5B, 0x5D, 0x7B and 0x7D: equal once bit 5
-		// is set and bits 1 and 2 are cleared.
-		t := (w|lsb*0x20)&(lsb*0xF9) ^ (lsb * 0x79)
-		if m := ((q-lsb)&^q | (t-lsb)&^t) & msb; m != 0 {
-			return i + bits.TrailingZeros64(m)>>3
-		}
-		i += 8
-	}
-	for i < len(s) {
-		switch s[i] {
-		case '"', '{', '}', '[', ']':
-			return i
-		}
 		i++
 	}
 	return i
@@ -380,38 +415,87 @@ func (dec *Decoder) refill() {
 	case *bytes.Buffer:
 		want, exact = r.Len(), true
 	}
+	// expected is how long values of this type have been, with some slack.
+	expected := 0
+	if dec.hint != nil {
+		if h := int(dec.hint.Load()); h > 0 {
+			expected = h + h/8 + 64
+		}
+	}
 	if exact {
 		// An in-memory reader says how much is left: take exactly that, or
 		// make a one-byte read to see its end of input.
 		want = max(want, 1)
-		if cap(dec.buf)-len(dec.buf) < want {
-			grown := make([]byte, len(dec.buf), len(dec.buf)+want)
-			copy(grown, dec.buf)
-			dec.buf = grown
-		}
+		dec.reserve(len(dec.buf) + want)
 	} else if cap(dec.buf) == 0 {
 		// The first buffer is sized from what values of this type took
 		// before, so that a typical body arrives in one read and a small
 		// one does not pay for a large buffer.
 		size := minRead
-		if dec.hint != nil {
-			if h := int(dec.hint.Load()); h > 0 {
-				size = min(max(h+h/8+64, 512), 1<<16)
-			}
+		if expected > 0 {
+			size = min(max(expected, 512), 1<<16)
 		}
-		dec.buf = make([]byte, 0, size)
+		dec.reserve(size)
 	} else if cap(dec.buf)-len(dec.buf) < minRead {
-		grown := make([]byte, len(dec.buf), 2*cap(dec.buf)+4*minRead)
-		copy(grown, dec.buf)
-		dec.buf = grown
+		dec.reserve(2*cap(dec.buf) + 4*minRead)
 	}
 	room := cap(dec.buf) - len(dec.buf)
-	n, err := dec.r.Read(dec.buf[len(dec.buf):cap(dec.buf)])
+	if !exact && expected >= 4*minRead && len(dec.buf) < expected {
+		// Ask a long value's reader for what the value still lacks rather
+		// than for all the room there is: a reader that prepares as much
+		// as it is asked for then does not prepare too much.
+		room = min(room, max(expected-len(dec.buf), minRead))
+	}
+	n, err := dec.r.Read(dec.buf[len(dec.buf) : len(dec.buf)+room])
 	// A first read that fills the buffer suggests the first value is longer
 	// than that; Decode then waits for it to close before decoding it.
 	dec.crowded = dec.scanned == 0 && len(dec.buf) == 0 && !exact && n == room
 	dec.buf = dec.buf[:len(dec.buf)+n]
 	dec.rerr = err
+}
+
+// inputs holds read buffers between decoders. A Decoder has no Close, so its
+// buffer goes back whenever a Decode leaves nothing unread in it.
+var inputs sync.Pool
+
+// maxPooled is the largest buffer kept for reuse.
+const maxPooled = 16 << 20
+
+// reserve makes the buffer at least size bytes long in capacity, keeping its
+// contents.
+func (dec *Decoder) reserve(size int) {
+	if cap(dec.buf) >= size {
+		return
+	}
+	var grown []byte
+	if held, _ := inputs.Get().(*[]byte); held != nil && cap(*held) >= size {
+		grown = (*held)[:len(dec.buf)]
+	} else {
+		grown = make([]byte, len(dec.buf), size)
+	}
+	copy(grown, dec.buf)
+	dec.recycle()
+	dec.buf = grown
+}
+
+// recycle gives the buffer up for reuse. Nothing decoded points into it:
+// strings and byte slices are copied out as they are decoded.
+func (dec *Decoder) recycle() {
+	if c := cap(dec.buf); c != 0 && c <= maxPooled {
+		held := dec.buf[:0]
+		inputs.Put(&held)
+	}
+	dec.buf = nil
+}
+
+// drained is called when a value has been decoded: a buffer with nothing left
+// to read in it is given up.
+func (dec *Decoder) drained() {
+	if dec.scanp == len(dec.buf) && dec.scanp != 0 {
+		dec.scanned += int64(dec.scanp)
+		dec.scanp = 0
+		dec.recycle()
+	}
 }
 
 // Buffered returns a reader of the data remaining in the Decoder's buffer. The
