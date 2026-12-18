@@ -251,12 +251,13 @@ const (
 func (d *decoder) scanNested(i int, at scanState) (int, scanState, error) {
 	s := d.s
 	var (
-		kinds   = at.kinds
-		copying = d.copying
-		depth   = at.depth
-		c       byte
-		st      int // where the token being read starts
-		err     error
+		kinds              = at.kinds
+		copying            = d.copying
+		escape, html, seps = d.escape, d.html, d.seps
+		depth              = at.depth
+		c                  byte
+		st                 int // where the token being read starts
+		err                error
 	)
 	switch at.phase {
 	case scanAfter:
@@ -283,7 +284,7 @@ value:
 					i += k + 2
 					// The same word shows whether the copy has anything
 					// to escape in the bytes before the quote.
-					if d.escape && escapeMask(w, d.html, d.seps)&(1<<(8*k)-1) != 0 {
+					if escape && escapeMask(w, html, seps)&(1<<(8*k)-1) != 0 {
 						d.rewrite(st, i)
 					}
 					break
@@ -293,7 +294,7 @@ value:
 		if i, err = d.skipString(i + 1); err != nil {
 			goto cut
 		}
-		if d.escape {
+		if escape {
 			d.rewrite(st, i)
 		}
 	case c-'1' <= 8:
@@ -417,6 +418,16 @@ after:
 	if depth == 0 {
 		return i, scanState{}, nil
 	}
+	// In compact input a comma is followed at once by the next key or
+	// value; that takes fewer tests than the general steps below.
+	if i+1 < len(s) && s[i] == ',' && s[i+1] > ' ' {
+		i++
+		if kinds&1 != 0 {
+			goto key
+		}
+		c = s[i]
+		goto value
+	}
 	if i < len(s) && s[i] <= ' ' {
 		if copying {
 			i = d.flushGap(i)
@@ -489,7 +500,7 @@ key:
 		if m := stringMask(w); m != 0 {
 			if k := bits.TrailingZeros64(m) >> 3; s[i+1+k] == '"' {
 				i += k + 2
-				if d.escape && escapeMask(w, d.html, d.seps)&(1<<(8*k)-1) != 0 {
+				if escape && escapeMask(w, html, seps)&(1<<(8*k)-1) != 0 {
 					d.rewrite(st, i)
 				}
 				goto colon
@@ -502,10 +513,15 @@ key:
 		}
 		return i, scanState{kinds, depth, scanKey}, err
 	}
-	if d.escape {
+	if escape {
 		d.rewrite(st, i)
 	}
 colon:
+	if i+1 < len(s) && s[i] == ':' && s[i+1] > ' ' {
+		i++
+		c = s[i]
+		goto value
+	}
 	if i < len(s) && s[i] <= ' ' {
 		if copying {
 			i = d.flushGap(i)
