@@ -844,6 +844,17 @@ func (d *decoder) number(i, bitSize int) (float64, int, bool) {
 		return f, i, true
 	}
 
+	// Next, exact integer arithmetic, for the sixteen and seventeen digit
+	// numbers that a float64 prints as.
+	if bitSize == 64 && (nd <= 19 || significantDigits(s[start:i]) <= 19) {
+		if f, ok := exactFloat(mant, exp); ok {
+			if neg {
+				f = -f
+			}
+			return f, i, true
+		}
+	}
+
 	f, err := strconv.ParseFloat(s[start:i], bitSize)
 	return f, i, err == nil
 }

@@ -1,6 +1,7 @@
 package jeson_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -391,6 +393,68 @@ func TestBlockAllocation(t *testing.T) {
 	for i, l := range kept {
 		if l.N != i%40 || *l.Name != fmt.Sprint("leaf-", i%40) {
 			t.Fatalf("kept leaf %d is %d %q", i, l.N, *l.Name)
+		}
+	}
+}
+
+// TestFloatParsing decodes numbers of every digit count and exponent, with and
+// without a fraction, and compares each with strconv.
+func TestFloatParsing(t *testing.T) {
+	rng := rand.New(rand.NewPCG(5, 6))
+	var b []byte
+	for range 2_000_000 {
+		b = b[:0]
+		if rng.IntN(4) == 0 {
+			b = append(b, '-')
+		}
+		digits := rng.IntN(20) + 1
+		point := rng.IntN(digits + 1) // digits before the decimal point
+		if point == 0 {
+			b = append(b, '0')
+		}
+		for k := range digits {
+			if k == point {
+				b = append(b, '.')
+			}
+			d := byte('0' + rng.IntN(10))
+			// Runs of zeros and nines sit close to rounding boundaries.
+			switch rng.IntN(12) {
+			case 0:
+				d = '0'
+			case 1:
+				d = '9'
+			}
+			// JSON has no leading zeros.
+			if k == 0 && point > 1 && d == '0' {
+				d = '7'
+			}
+			b = append(b, d)
+		}
+		if rng.IntN(3) == 0 {
+			b = strconv.AppendInt(append(b, 'e'), int64(rng.IntN(45)-22), 10)
+		}
+		want, err := strconv.ParseFloat(string(b), 64)
+		var got float64
+		gotErr := jeson.Unmarshal(b, &got)
+		if (err == nil) != (gotErr == nil) || (err == nil && math.Float64bits(want) != math.Float64bits(got)) {
+			t.Fatalf("%s: strconv %v (%v), jeson %v (%v)", b, want, err, got, gotErr)
+		}
+	}
+	// Halfway cases and their neighbours, written out in full.
+	for range 200_000 {
+		f := math.Float64frombits(rng.Uint64()>>12 | uint64(1023-60+rng.IntN(120))<<52)
+		for _, x := range []float64{f, math.Nextafter(f, 0), math.Nextafter(f, math.Inf(1))} {
+			for _, prec := range []int{15, 16, 17, 18, 19} {
+				text := strconv.AppendFloat(nil, x, 'g', prec, 64)
+				if bytes.ContainsAny(text, "e") && !bytes.Contains(text, []byte("e+")) && !bytes.Contains(text, []byte("e-")) {
+					continue
+				}
+				want, _ := strconv.ParseFloat(string(text), 64)
+				var got float64
+				if err := jeson.Unmarshal(text, &got); err != nil || math.Float64bits(want) != math.Float64bits(got) {
+					t.Fatalf("%s: strconv %v, jeson %v (%v)", text, want, got, err)
+				}
+			}
 		}
 	}
 }

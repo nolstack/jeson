@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -29,6 +30,7 @@ type Decoder struct {
 
 	frame   frame // the value now arriving, when it spans reads
 	crowded bool  // the first read filled the buffer
+	hint    *atomic.Uint32
 
 	std  *json.Decoder
 	base int64         // stream offset where std took over
@@ -106,6 +108,7 @@ func (dec *Decoder) Decode(v any) error {
 	if dec.std != nil || dec.useNumber || dec.disallowUnknown {
 		return dec.rebase(dec.handover().Decode(v))
 	}
+	dec.hint = &streamHints[typeSlot((*eface)(unsafe.Pointer(&v)).typ)]
 	for {
 		d := decoder{s: unsafe.String(unsafe.SliceData(dec.buf), len(dec.buf))}
 		start := d.ws(dec.scanp)
@@ -135,11 +138,12 @@ func (dec *Decoder) Decode(v any) error {
 					}
 					// While the value is small that is cheap enough to do
 					// on every read, which reports an error exactly when
-					// encoding/json would; after that, at every fourfold
-					// growth.
+					// encoding/json would; after that, each time it has
+					// doubled, so a reader that hands out a few bytes at
+					// a time does not make the checks quadratic.
 					f.check = size + 1
-					if size >= 4096 {
-						f.check = 4 * size
+					if size >= 256 {
+						f.check = 2 * size
 					}
 				}
 				dec.refill()
@@ -155,6 +159,12 @@ func (dec *Decoder) Decode(v any) error {
 				(end < len(dec.buf) || dec.rerr == io.EOF || !needsLookahead(dec.buf[start])) {
 				dec.scanp = end
 				f.active = false
+				// Remember the size: up at once, down gradually.
+				if size, last := uint32(min(end-start, 1<<20)), dec.hint.Load(); size > last {
+					dec.hint.Store(size)
+				} else if size < last {
+					dec.hint.Store(last - (last-size+7)/8)
+				}
 				return nil
 			}
 		}
@@ -180,6 +190,10 @@ func (dec *Decoder) Decode(v any) error {
 		dec.refill()
 	}
 }
+
+// streamHints remembers, per target type, how long the values decoded from
+// streams have been.
+var streamHints [256]atomic.Uint32
 
 // frame follows one object or array that arrives over several reads.
 type frame struct {
@@ -375,8 +389,19 @@ func (dec *Decoder) refill() {
 			copy(grown, dec.buf)
 			dec.buf = grown
 		}
+	} else if cap(dec.buf) == 0 {
+		// The first buffer is sized from what values of this type took
+		// before, so that a typical body arrives in one read and a small
+		// one does not pay for a large buffer.
+		size := minRead
+		if dec.hint != nil {
+			if h := int(dec.hint.Load()); h > 0 {
+				size = min(max(h+h/8+64, 512), 1<<16)
+			}
+		}
+		dec.buf = make([]byte, 0, size)
 	} else if cap(dec.buf)-len(dec.buf) < minRead {
-		grown := make([]byte, len(dec.buf), 2*cap(dec.buf)+minRead)
+		grown := make([]byte, len(dec.buf), 2*cap(dec.buf)+4*minRead)
 		copy(grown, dec.buf)
 		dec.buf = grown
 	}
@@ -486,7 +511,8 @@ func (enc *Encoder) Encode(v any) error {
 	}
 	out := b
 	if enc.prefix != "" || enc.indent != "" {
-		if laid, ok := appendIndent(enc.laidOut[:0], b, enc.prefix, enc.indent); ok {
+		// b is this encoder's own output unless encoding/json wrote it.
+		if laid, done := appendIndent(enc.laidOut[:0], b, enc.prefix, enc.indent, ok); done {
 			enc.laidOut = laid
 			out = laid
 		} else {

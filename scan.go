@@ -151,9 +151,33 @@ func (d *decoder) skipNested(i int) (int, error) {
 value:
 	switch {
 	case c == '"':
-		if j, _ := d.strEnd(i + 1); j < len(s) && s[j] == '"' {
-			i = j + 1
-		} else if i, err = d.skipString(i + 1); err != nil {
+		// Most strings here are short: settle those with one word.
+		if i+9 <= len(s) {
+			w := load64(s, i+1)
+			q := w ^ (lsb * '"')
+			b := w ^ (lsb * '\\')
+			if m := ((q-lsb)&^q | (b-lsb)&^b | (w-lsb*0x20)&^w) & msb; m != 0 {
+				if k := i + 1 + bits.TrailingZeros64(m)>>3; s[k] == '"' {
+					i = k + 1
+					break
+				}
+			}
+		}
+		if i, err = d.skipString(i + 1); err != nil {
+			return i, err
+		}
+	case c-'1' <= 8:
+		// A plain integer is scanned in place; anything more goes through
+		// skipNumber.
+		j := i + 1
+		for j < len(s) && s[j]-'0' <= 9 {
+			j++
+		}
+		if j < len(s) && s[j] != '.' && s[j]|0x20 != 'e' {
+			i = j
+			break
+		}
+		if i, err = d.skipNumber(i); err != nil {
 			return i, err
 		}
 	case c == '{':
@@ -272,11 +296,21 @@ key:
 	if s[i] != '"' {
 		return i, errBail
 	}
-	if j, _ := d.strEnd(i + 1); j < len(s) && s[j] == '"' {
-		i = j + 1
-	} else if i, err = d.skipString(i + 1); err != nil {
+	if i+9 <= len(s) {
+		w := load64(s, i+1)
+		q := w ^ (lsb * '"')
+		b := w ^ (lsb * '\\')
+		if m := ((q-lsb)&^q | (b-lsb)&^b | (w-lsb*0x20)&^w) & msb; m != 0 {
+			if k := i + 1 + bits.TrailingZeros64(m)>>3; s[k] == '"' {
+				i = k + 1
+				goto colon
+			}
+		}
+	}
+	if i, err = d.skipString(i + 1); err != nil {
 		return i, err
 	}
+colon:
 	if i < len(s) && s[i] <= ' ' {
 		i = d.ws(i)
 	}

@@ -29,7 +29,7 @@ func MarshalIndent(v any, prefix, indent string) ([]byte, error) {
 		return nil, err
 	}
 	// Indented output is usually somewhat under twice the compact size.
-	if out, ok := appendIndent(make([]byte, 0, len(b)*2), b, prefix, indent); ok {
+	if out, ok := appendIndent(make([]byte, 0, len(b)*2), b, prefix, indent, true); ok {
 		return out, nil
 	}
 	var out bytes.Buffer
@@ -66,7 +66,8 @@ func Compact(dst *bytes.Buffer, src []byte) error {
 
 // Indent appends to dst an indented form of the JSON-encoded src.
 func Indent(dst *bytes.Buffer, src []byte, prefix, indent string) error {
-	out, ok := appendIndent(dst.AvailableBuffer(), src, prefix, indent)
+	dst.Grow(len(src) + len(src)/2)
+	out, ok := appendIndent(dst.AvailableBuffer(), src, prefix, indent, false)
 	if !ok {
 		// encoding/json builds the error and leaves dst as it was.
 		return json.Indent(dst, src, prefix, indent)
@@ -79,20 +80,30 @@ func Indent(dst *bytes.Buffer, src []byte, prefix, indent string) error {
 // on a line of its own: prefix, then one indent per nesting level. Space
 // before the value is dropped and space after it is kept, as encoding/json
 // does. It reports false if src is not valid JSON.
-func appendIndent(dst, src []byte, prefix, indent string) ([]byte, bool) {
+//
+// trusted says that src is jeson's own compact output, optionally followed by
+// a newline: it is then laid out without being validated again.
+func appendIndent(dst, src []byte, prefix, indent string, trusted bool) ([]byte, bool) {
 	s := unsafe.String(unsafe.SliceData(src), len(src))
 	d := decoder{s: s}
-	start := d.ws(0)
-	end, err := d.skip(start)
-	if err != nil || d.ws(end) != len(s) {
-		return dst, false
-	}
-	// Trailing space is copied as it is, except that Go versions disagree on
-	// a newline followed by more space on the same line. That rare tail is
-	// left to encoding/json.
-	for k := end; k+1 < len(s); k++ {
-		if s[k] == '\n' && s[k+1] != '\n' {
+	start, end := 0, len(s)
+	if trusted {
+		for end > 0 && s[end-1] == '\n' {
+			end--
+		}
+	} else {
+		start = d.ws(0)
+		var err error
+		if end, err = d.skip(start); err != nil || d.ws(end) != len(s) {
 			return dst, false
+		}
+		// Trailing space is copied as it is, except that Go versions
+		// disagree on a newline followed by more space on the same line.
+		// That rare tail is left to encoding/json.
+		for k := end; k+1 < len(s); k++ {
+			if s[k] == '\n' && s[k+1] != '\n' {
+				return dst, false
+			}
 		}
 	}
 	depth := 0
