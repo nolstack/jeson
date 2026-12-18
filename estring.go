@@ -54,16 +54,16 @@ func cleanWord(w uint64, html bool) bool { return dirtyMask(w, html) == 0 }
 // above the first marked one may be marked spuriously; the lowest mark is
 // always right.
 func dirtyMask(w uint64, html bool) uint64 {
-	q := w ^ (lsb * '"')
 	b := w ^ (lsb * '\\')
-	m := (q-lsb)&^q | (b-lsb)&^b | (w-lsb*0x20)&^w | w
 	if html {
-		// '<' and '>' differ only in bit 1.
-		a := (w | lsb*0x02) ^ (lsb * 0x3E)
-		amp := w ^ (lsb * '&')
-		m |= (a-lsb)&^a | (amp-lsb)&^amp
+		// Two tests cover four bytes: '"' and '&' differ only in bit 2, '<'
+		// and '>' only in bit 1.
+		qa := (w | lsb*0x04) ^ (lsb * '&')
+		lg := (w | lsb*0x02) ^ (lsb * '>')
+		return ((qa-lsb)&^qa | (lg-lsb)&^lg | (b-lsb)&^b | (w-lsb*0x20)&^w | w) & msb
 	}
-	return m & msb
+	q := w ^ (lsb * '"')
+	return ((q-lsb)&^q | (b-lsb)&^b | (w-lsb*0x20)&^w | w) & msb
 }
 
 // cleanString reports whether s can be copied into a JSON string as it is.
@@ -228,6 +228,24 @@ func appendEscaped(dst []byte, s string, from int, html bool) []byte {
 // appendCompact appends src, which must be one valid JSON value, without
 // insignificant whitespace. It reports false if src is not valid JSON.
 func appendCompact(dst, src []byte, html, separators bool) ([]byte, bool) {
+	// An object or array is validated and copied in the same pass: the scan
+	// flushes its input at each stretch of whitespace and at each string
+	// that needs escaping, so input that is already compact is copied in
+	// one piece.
+	s := unsafe.String(unsafe.SliceData(src), len(src))
+	d := decoder{s: s, copying: true, escape: html || separators, html: html, seps: separators, out: dst}
+	if start := d.ws(0); start < len(s) && (s[start] == '{' || s[start] == '[') {
+		d.from = start
+		if end, err := d.skipNested(start); err == nil && d.ws(end) == len(s) {
+			return append(d.out, s[d.from:end]...), true
+		}
+	}
+	// Anything else, including input nested too deeply for that scan, takes
+	// two passes.
+	return appendCompactSlow(dst, src, html, separators)
+}
+
+func appendCompactSlow(dst, src []byte, html, separators bool) ([]byte, bool) {
 	d := decoder{s: unsafe.String(unsafe.SliceData(src), len(src))}
 	end, err := d.skip(d.ws(0))
 	if err != nil || d.ws(end) != len(src) {

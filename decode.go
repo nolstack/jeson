@@ -34,6 +34,13 @@ type decoder struct {
 	scratch []byte
 	escaped bool
 
+	// When copying is set, the validating scan also copies the input to out
+	// without the whitespace between tokens: from is where the part not yet
+	// copied begins. With escape set it rewrites string literals too.
+	copying, escape, html, seps bool
+	out                         []byte
+	from                        int
+
 	// blocks are the arrays that pointed-to values are currently being
 	// carved from, for the pointer types met most recently.
 	blocks    [4]block

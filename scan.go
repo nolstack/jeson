@@ -133,6 +133,78 @@ func (d *decoder) skip(i int) (int, error) {
 	return i, errBail
 }
 
+// shortString returns the index after the string that opens at s[i] when its
+// closing quote lies within the next eight bytes and nothing before it needs
+// a closer look; otherwise it returns i.
+func (d *decoder) shortString(i int) int {
+	s := d.s
+	if i+9 > len(s) {
+		return i
+	}
+	w := load64(s, i+1)
+	q := w ^ (lsb * '"')
+	b := w ^ (lsb * '\\')
+	if m := ((q-lsb)&^q | (b-lsb)&^b | (w-lsb*0x20)&^w) & msb; m != 0 {
+		if k := i + 1 + bits.TrailingZeros64(m)>>3; s[k] == '"' {
+			return k + 1
+		}
+	}
+	return i
+}
+
+// gap skips whitespace between tokens. When the scan is also copying its
+// input, what came before the whitespace is flushed first, which is how the
+// whitespace gets left out.
+func (d *decoder) gap(i int) int {
+	if !d.copying {
+		return d.ws(i)
+	}
+	d.out = append(d.out, d.s[d.from:i]...)
+	i = d.ws(i)
+	d.from = i
+	return i
+}
+
+// rewrite replaces the string literal s[st:end] in the copy by an escaped one
+// if it holds anything the copy has to escape.
+func (d *decoder) rewrite(st, end int) {
+	lit := d.s[st:end]
+	if !needsRewrite(lit, d.html, d.seps) {
+		return
+	}
+	d.out = append(d.out, d.s[d.from:st]...)
+	d.out = appendRawString(d.out, lit, d.html, d.seps)
+	d.from = end
+}
+
+// needsRewrite reports whether lit may contain '<', '>' or '&' (for html) or
+// a non-ASCII byte (for seps, which is after U+2028 and U+2029).
+func needsRewrite(lit string, html, seps bool) bool {
+	i := 0
+	for ; i+8 <= len(lit); i += 8 {
+		w := load64(lit, i)
+		var m uint64
+		if html {
+			lg := (w | lsb*0x02) ^ (lsb * '>')
+			amp := w ^ (lsb * '&')
+			m = (lg-lsb)&^lg | (amp-lsb)&^amp
+		}
+		if seps {
+			m |= w
+		}
+		if m&msb != 0 {
+			return true
+		}
+	}
+	for ; i < len(lit); i++ {
+		c := lit[i]
+		if html && (c == '<' || c == '>' || c == '&') || seps && c >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
 // nestedInline is how many levels of nesting skipNested tracks itself, one bit
 // each; deeper containers go through the recursive skipObject and skipArray.
 const nestedInline = 64
@@ -145,6 +217,7 @@ func (d *decoder) skipNested(i int) (int, error) {
 		kinds uint64 // open containers, innermost in bit 0, set for objects
 		depth int
 		c     = s[i]
+		st    int // where the string being read starts
 		err   error
 	)
 
@@ -152,19 +225,15 @@ value:
 	switch {
 	case c == '"':
 		// Most strings here are short: settle those with one word.
-		if i+9 <= len(s) {
-			w := load64(s, i+1)
-			q := w ^ (lsb * '"')
-			b := w ^ (lsb * '\\')
-			if m := ((q-lsb)&^q | (b-lsb)&^b | (w-lsb*0x20)&^w) & msb; m != 0 {
-				if k := i + 1 + bits.TrailingZeros64(m)>>3; s[k] == '"' {
-					i = k + 1
-					break
-				}
+		st = i
+		i = d.shortString(i)
+		if i == st {
+			if i, err = d.skipString(i + 1); err != nil {
+				return i, err
 			}
 		}
-		if i, err = d.skipString(i + 1); err != nil {
-			return i, err
+		if d.escape {
+			d.rewrite(st, i)
 		}
 	case c-'1' <= 8:
 		// A plain integer is scanned in place; anything more goes through
@@ -182,6 +251,9 @@ value:
 		}
 	case c == '{':
 		if depth == nestedInline {
+			if d.copying {
+				return i, errBail
+			}
 			d.depth += nestedInline
 			i, err = d.skipObject(i + 1)
 			d.depth -= nestedInline
@@ -192,7 +264,7 @@ value:
 		}
 		kinds, depth = kinds<<1|1, depth+1
 		if i++; i < len(s) && s[i] <= ' ' {
-			i = d.ws(i)
+			i = d.gap(i)
 		}
 		if i >= len(s) {
 			return i, errShort
@@ -204,6 +276,9 @@ value:
 		i++
 	case c == '[':
 		if depth == nestedInline {
+			if d.copying {
+				return i, errBail
+			}
 			d.depth += nestedInline
 			i, err = d.skipArray(i + 1)
 			d.depth -= nestedInline
@@ -214,7 +289,7 @@ value:
 		}
 		kinds, depth = kinds<<1, depth+1
 		if i++; i < len(s) && s[i] <= ' ' {
-			i = d.ws(i)
+			i = d.gap(i)
 		}
 		if i >= len(s) {
 			return i, errShort
@@ -251,7 +326,7 @@ after:
 		return i, nil
 	}
 	if i < len(s) && s[i] <= ' ' {
-		i = d.ws(i)
+		i = d.gap(i)
 	}
 	if i >= len(s) {
 		return i, errShort
@@ -261,7 +336,7 @@ after:
 		switch c {
 		case ',':
 			if i++; i < len(s) && s[i] <= ' ' {
-				i = d.ws(i)
+				i = d.gap(i)
 			}
 			goto key
 		case '}':
@@ -274,7 +349,7 @@ after:
 	switch c {
 	case ',':
 		if i++; i < len(s) && s[i] <= ' ' {
-			i = d.ws(i)
+			i = d.gap(i)
 		}
 		if i >= len(s) {
 			return i, errShort
@@ -296,23 +371,18 @@ key:
 	if s[i] != '"' {
 		return i, errBail
 	}
-	if i+9 <= len(s) {
-		w := load64(s, i+1)
-		q := w ^ (lsb * '"')
-		b := w ^ (lsb * '\\')
-		if m := ((q-lsb)&^q | (b-lsb)&^b | (w-lsb*0x20)&^w) & msb; m != 0 {
-			if k := i + 1 + bits.TrailingZeros64(m)>>3; s[k] == '"' {
-				i = k + 1
-				goto colon
-			}
+	st = i
+	i = d.shortString(i)
+	if i == st {
+		if i, err = d.skipString(i + 1); err != nil {
+			return i, err
 		}
 	}
-	if i, err = d.skipString(i + 1); err != nil {
-		return i, err
+	if d.escape {
+		d.rewrite(st, i)
 	}
-colon:
 	if i < len(s) && s[i] <= ' ' {
-		i = d.ws(i)
+		i = d.gap(i)
 	}
 	if i >= len(s) {
 		return i, errShort
@@ -321,7 +391,7 @@ colon:
 		return i, errBail
 	}
 	if i++; i < len(s) && s[i] <= ' ' {
-		i = d.ws(i)
+		i = d.gap(i)
 	}
 	if i >= len(s) {
 		return i, errShort
@@ -420,7 +490,7 @@ func (d *decoder) skipObject(i int) (int, error) {
 	if d.depth++; d.depth > maxDepth {
 		return i, errBail
 	}
-	i = d.ws(i)
+	i = d.gap(i)
 	if i < len(s) && s[i] == '}' {
 		d.depth--
 		return i + 1, nil
@@ -433,14 +503,14 @@ func (d *decoder) skipObject(i int) (int, error) {
 		if i, err = d.skipString(i + 1); err != nil {
 			return i, err
 		}
-		i = d.ws(i)
+		i = d.gap(i)
 		if i >= len(s) || s[i] != ':' {
 			return i, d.fail(i)
 		}
 		if i, err = d.skip(d.ws(i + 1)); err != nil {
 			return i, err
 		}
-		i = d.ws(i)
+		i = d.gap(i)
 		if i >= len(s) {
 			return i, errShort
 		}
@@ -462,7 +532,7 @@ func (d *decoder) skipArray(i int) (int, error) {
 	if d.depth++; d.depth > maxDepth {
 		return i, errBail
 	}
-	i = d.ws(i)
+	i = d.gap(i)
 	if i < len(s) && s[i] == ']' {
 		d.depth--
 		return i + 1, nil
@@ -472,7 +542,7 @@ func (d *decoder) skipArray(i int) (int, error) {
 		if i, err = d.skip(i); err != nil {
 			return i, err
 		}
-		i = d.ws(i)
+		i = d.gap(i)
 		if i >= len(s) {
 			return i, errShort
 		}

@@ -727,18 +727,49 @@ func keyPrefix(rest string) uint64 {
 
 // sortOrder sorts by prefix; tie compares the full keys of two entries whose
 // prefixes are equal.
+//
+// Map keys are distinct, so the order is strict. Nearly every comparison is
+// settled by the two prefixes, which is why this is written out rather than
+// left to a generic sort calling back for each one.
 func sortOrder(o []sortKey, tie func(x, y int32) int) {
-	if len(o) > 48 {
-		slices.SortFunc(o, func(x, y sortKey) int {
-			switch {
-			case x.prefix < y.prefix:
-				return -1
-			case x.prefix > y.prefix:
-				return 1
+	before := func(x, y sortKey) bool {
+		return x.prefix < y.prefix || (x.prefix == y.prefix && tie(x.idx, y.idx) < 0)
+	}
+	// Quicksort with a median-of-three pivot down to short runs, sorting the
+	// smaller side by recursion and looping on the larger.
+	for len(o) > 12 {
+		mid, last := len(o)/2, len(o)-1
+		if before(o[mid], o[0]) {
+			o[mid], o[0] = o[0], o[mid]
+		}
+		if before(o[last], o[0]) {
+			o[last], o[0] = o[0], o[last]
+		}
+		if before(o[last], o[mid]) {
+			o[last], o[mid] = o[mid], o[last]
+		}
+		pivot := o[mid]
+		i, j := 0, last
+		for i <= j {
+			for before(o[i], pivot) {
+				i++
 			}
-			return tie(x.idx, y.idx)
-		})
-		return
+			for before(pivot, o[j]) {
+				j--
+			}
+			if i <= j {
+				o[i], o[j] = o[j], o[i]
+				i++
+				j--
+			}
+		}
+		if j+1 < len(o)-i {
+			sortOrder(o[:j+1], tie)
+			o = o[i:]
+		} else {
+			sortOrder(o[i:], tie)
+			o = o[:j+1]
+		}
 	}
 	for i := 1; i < len(o); i++ {
 		x := o[i]
