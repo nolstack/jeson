@@ -90,15 +90,13 @@ func appendIndent(dst, src []byte, prefix, indent string, trusted bool, depth in
 			}
 		}
 	}
+	// The lead of every line is cut from one prepared string.
+	var lay encoder
+	lay.layout(prefix, indent)
 	for i := start; i < end; {
 		// Copy up to the next byte that changes the layout.
 		j := i
-	run:
-		for j < end {
-			switch s[j] {
-			case ' ', '\t', '\n', '\r', '"', '{', '}', '[', ']', ',', ':':
-				break run
-			}
+		for j < end && !layoutStop[s[j]] {
 			j++
 		}
 		dst = append(dst, s[i:j]...)
@@ -128,14 +126,17 @@ func appendIndent(dst, src []byte, prefix, indent string, trusted bool, depth in
 				continue
 			}
 			depth++
-			dst = appendNewline(dst, prefix, indent, depth)
+			lay.level = depth
+			dst = lay.newline(dst)
 		case '}', ']':
 			depth--
-			dst = appendNewline(dst, prefix, indent, depth)
+			lay.level = depth
+			dst = lay.newline(dst)
 			dst = append(dst, c)
 		case ',':
 			dst = append(dst, ',')
-			dst = appendNewline(dst, prefix, indent, depth)
+			lay.level = depth
+			dst = lay.newline(dst)
 		case ':':
 			dst = append(dst, ':', ' ')
 		}
@@ -144,14 +145,14 @@ func appendIndent(dst, src []byte, prefix, indent string, trusted bool, depth in
 	return append(dst, s[end:]...), true
 }
 
-func appendNewline(dst []byte, prefix, indent string, depth int) []byte {
-	dst = append(dst, '\n')
-	dst = append(dst, prefix...)
-	for range depth {
-		dst = append(dst, indent...)
+// layoutStop marks the bytes at which appendIndent has something to do: space,
+// quotes, brackets, commas and colons.
+var layoutStop = func() (t [256]bool) {
+	for _, c := range []byte(" \t\n\r\"{}[],:") {
+		t[c] = true
 	}
-	return dst
-}
+	return t
+}()
 
 // HTMLEscape appends to dst the JSON-encoded src with <, >, &, U+2028 and
 // U+2029 inside string literals escaped so it is safe to embed in HTML.
