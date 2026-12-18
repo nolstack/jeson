@@ -64,6 +64,10 @@ type enode struct {
 	fields   []efield
 	hot      []hotField // parallel to fields
 
+	// wideKeys holds, per field, a plain and an HTML-escaped key too long
+	// for hotField; nil if no field has one.
+	wideKeys [2][][32]byte
+
 	// For maps encoded through reflect: slice types to copy entries into,
 	// the key size, and a pool of that working space.
 	keySlice, valSlice reflect.Type
@@ -90,10 +94,11 @@ type hotField struct {
 	// bytes; klen is their length, or zero when the full field is needed.
 	key    [2][16]byte
 	klen   [2]uint8
-	fast   ekind  // kind written inline by the loop, or zero
-	size   uint8  // integer size for fast integer kinds
-	slow   bool   // embedded pointers, omitempty or omitzero apply
-	offset uint32 // field offset, valid when no embedded pointer is involved
+	wide   [2]uint8 // lengths of a key of 17 to 32 bytes, kept in enode.wideKeys
+	fast   ekind    // kind written inline by the loop, or zero
+	size   uint8    // integer size for fast integer kinds
+	slow   bool     // embedded pointers, omitempty or omitzero apply
+	offset uint32   // field offset, valid when no embedded pointer is involved
 }
 
 var (
@@ -248,6 +253,7 @@ func ecompileMap(t reflect.Type, n *enode) {
 
 func ecompileStruct(t reflect.Type, n *enode) {
 	n.kind = eStruct
+	wide := false
 	for _, c := range structFields(t) {
 		f := efield{
 			offset: c.offset, hops: c.hops, node: ecompile(c.typ), ftype: c.typ,
@@ -283,9 +289,24 @@ func ecompileStruct(t reflect.Type, n *enode) {
 			copy(h.key[0][:], f.key)
 			copy(h.key[1][:], f.keyHTML)
 			h.klen = [2]uint8{uint8(len(f.key)), uint8(len(f.keyHTML))}
+		} else if len(f.key) <= 32 && len(f.keyHTML) <= 32 {
+			h.wide = [2]uint8{uint8(len(f.key)), uint8(len(f.keyHTML))}
+			wide = true
 		}
 		n.fields = append(n.fields, f)
 		n.hot = append(n.hot, h)
+	}
+	if wide {
+		// Longer keys are kept beside the hot fields, one slot per field.
+		for v := range n.wideKeys {
+			n.wideKeys[v] = make([][32]byte, len(n.fields))
+		}
+		for i := range n.fields {
+			if n.hot[i].wide[0] != 0 {
+				copy(n.wideKeys[0][i][:], n.fields[i].key)
+				copy(n.wideKeys[1][i][:], n.fields[i].keyHTML)
+			}
+		}
 	}
 }
 

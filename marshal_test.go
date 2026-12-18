@@ -721,6 +721,31 @@ func TestStringEncodings(t *testing.T) {
 	checkMarshal(t, "日本語のテキスト、ひらがな、カタカナ。Ünïcödé ελληνικά кириллица \u2028\u2029 😀 \xed\xa0\x80")
 }
 
+// TestKeyLengths encodes structs whose keys run through every length around
+// the sizes at which the key is stored differently, plain and HTML-escaped.
+func TestKeyLengths(t *testing.T) {
+	for _, mark := range []string{"", "&", "<>"} {
+		var fields []reflect.StructField
+		for n := 1; n <= 40; n++ {
+			name := mark + strings.Repeat("k", n)
+			for i, typ := range []reflect.Type{reflect.TypeFor[string](), reflect.TypeFor[int](), reflect.TypeFor[[]int](), reflect.TypeFor[*int]()} {
+				fields = append(fields, reflect.StructField{
+					Name: fmt.Sprintf("F%d_%d", n, i),
+					Type: typ,
+					Tag:  reflect.StructTag(fmt.Sprintf(`json:"%s%d"`, name, i)),
+				})
+			}
+		}
+		v := reflect.New(reflect.StructOf(fields)).Elem()
+		for i := 0; i < v.NumField(); i += 4 {
+			v.Field(i).SetString("value")
+			v.Field(i + 1).SetInt(int64(i) * 7919)
+		}
+		checkMarshal(t, v.Interface())
+		checkMarshal(t, v.Addr().Interface())
+	}
+}
+
 // TestStringEveryByte puts every byte at every position of strings of the
 // lengths at which the string writer changes its way of working.
 func TestStringEveryByte(t *testing.T) {

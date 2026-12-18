@@ -678,6 +678,11 @@ fields:
 			b = b[:at+16]
 			*(*[16]byte)(b[at:]) = h.key[variant]
 			b = b[:at+int(h.klen[variant])]
+		} else if at := len(b); h.wide[variant] != 0 && cap(b)-at >= 32 {
+			// A key of up to 32 bytes: the same, from the node's table.
+			b = b[:at+32]
+			*(*[32]byte)(b[at:]) = n.wideKeys[variant][i]
+			b = b[:at+int(h.wide[variant])]
 		} else if html {
 			b = append(b, n.fields[i].keyHTML...)
 		} else {
