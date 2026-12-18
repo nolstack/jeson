@@ -22,23 +22,6 @@ type (
 	MarshalerError        = json.MarshalerError
 )
 
-// MarshalIndent is like Marshal but indents the output.
-func MarshalIndent(v any, prefix, indent string) ([]byte, error) {
-	b, err := Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	// Indented output is usually somewhat under twice the compact size.
-	if out, ok := appendIndent(make([]byte, 0, len(b)*2), b, prefix, indent, true); ok {
-		return out, nil
-	}
-	var out bytes.Buffer
-	if err := json.Indent(&out, b, prefix, indent); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
-}
-
 // Valid reports whether data is a valid JSON encoding.
 func Valid(data []byte) bool {
 	d := decoder{s: unsafe.String(unsafe.SliceData(data), len(data))}
@@ -67,7 +50,7 @@ func Compact(dst *bytes.Buffer, src []byte) error {
 // Indent appends to dst an indented form of the JSON-encoded src.
 func Indent(dst *bytes.Buffer, src []byte, prefix, indent string) error {
 	dst.Grow(len(src) + len(src)/2)
-	out, ok := appendIndent(dst.AvailableBuffer(), src, prefix, indent, false)
+	out, ok := appendIndent(dst.AvailableBuffer(), src, prefix, indent, false, 0)
 	if !ok {
 		// encoding/json builds the error and leaves dst as it was.
 		return json.Indent(dst, src, prefix, indent)
@@ -82,8 +65,9 @@ func Indent(dst *bytes.Buffer, src []byte, prefix, indent string) error {
 // does. It reports false if src is not valid JSON.
 //
 // trusted says that src is jeson's own compact output, optionally followed by
-// a newline: it is then laid out without being validated again.
-func appendIndent(dst, src []byte, prefix, indent string, trusted bool) ([]byte, bool) {
+// a newline: it is then laid out without being validated again. depth is the
+// nesting level the value itself sits at.
+func appendIndent(dst, src []byte, prefix, indent string, trusted bool, depth int) ([]byte, bool) {
 	s := unsafe.String(unsafe.SliceData(src), len(src))
 	d := decoder{s: s}
 	start, end := 0, len(s)
@@ -106,7 +90,6 @@ func appendIndent(dst, src []byte, prefix, indent string, trusted bool) ([]byte,
 			}
 		}
 	}
-	depth := 0
 	for i := start; i < end; {
 		// Copy up to the next byte that changes the layout.
 		j := i

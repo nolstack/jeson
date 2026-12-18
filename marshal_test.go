@@ -28,6 +28,17 @@ func checkMarshal(t testing.TB, v any) {
 	} else if string(want) != string(got) {
 		t.Errorf("%T:\nwant %s\ngot  %s", v, want, got)
 	}
+	// The indented form is written by the encoder itself, so it gets the
+	// same comparison.
+	for _, style := range [][2]string{{"", "  "}, {">", "\t"}, {"", ""}} {
+		want, wantErr := json.MarshalIndent(v, style[0], style[1])
+		got, gotErr := jeson.MarshalIndent(v, style[0], style[1])
+		if errText(wantErr) != errText(gotErr) {
+			t.Errorf("indent %q %T %+v:\nstd   err %v\njeson err %v", style, v, v, wantErr, gotErr)
+		} else if string(want) != string(got) {
+			t.Errorf("indent %q %T:\nwant %s\ngot  %s", style, v, want, got)
+		}
+	}
 }
 
 // Marshalers in every receiver combination.

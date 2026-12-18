@@ -458,8 +458,6 @@ type Encoder struct {
 	err            error
 	html           bool
 	prefix, indent string
-	laidOut        []byte // indented output, reused between calls
-	indented       bytes.Buffer
 }
 
 var outputs = sync.Pool{New: func() any {
@@ -487,7 +485,11 @@ func (enc *Encoder) Encode(v any) error {
 	// The buffer comes from a pool rather than the Encoder, so an Encoder
 	// made for a single response costs no buffer growth either.
 	held := outputs.Get().(*[]byte)
+	laidOut := enc.prefix != "" || enc.indent != ""
 	e := encoder{html: enc.html}
+	if laidOut {
+		e.layout(enc.prefix, enc.indent)
+	}
 	b, ok := e.iface((*held)[:0], v)
 	e.release(ok)
 	defer func() {
@@ -504,26 +506,15 @@ func (enc *Encoder) Encode(v any) error {
 		var out bytes.Buffer
 		std := json.NewEncoder(&out)
 		std.SetEscapeHTML(enc.html)
+		if laidOut {
+			std.SetIndent(enc.prefix, enc.indent)
+		}
 		if err := std.Encode(v); err != nil {
 			return err
 		}
 		b = append(b[:0], out.Bytes()...)
 	}
-	out := b
-	if enc.prefix != "" || enc.indent != "" {
-		// b is this encoder's own output unless encoding/json wrote it.
-		if laid, done := appendIndent(enc.laidOut[:0], b, enc.prefix, enc.indent, ok); done {
-			enc.laidOut = laid
-			out = laid
-		} else {
-			enc.indented.Reset()
-			if err := json.Indent(&enc.indented, b, enc.prefix, enc.indent); err != nil {
-				return err
-			}
-			out = enc.indented.Bytes()
-		}
-	}
-	if _, err := enc.w.Write(out); err != nil {
+	if _, err := enc.w.Write(b); err != nil {
 		enc.err = err
 	}
 	return enc.err

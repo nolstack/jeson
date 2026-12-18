@@ -25,6 +25,70 @@ type encoder struct {
 	depth   int
 	html    bool
 	scratch *scratch // map sorting space, taken from a pool on first use
+
+	// With pretty set the output is laid out as Indent would lay it out:
+	// level is the nesting depth, and pad is prefix followed by enough
+	// copies of indent to cut every line's lead from.
+	pretty              bool
+	level               int
+	prefix, indent, pad string
+}
+
+// padStyle caches the pad for the prefix and indent used last.
+type padStyle struct{ prefix, indent, pad string }
+
+var lastPad atomic.Pointer[padStyle]
+
+// layout switches the encoder to indented output.
+func (e *encoder) layout(prefix, indent string) {
+	e.pretty, e.prefix, e.indent = true, prefix, indent
+	if p := lastPad.Load(); p != nil && p.prefix == prefix && p.indent == indent {
+		e.pad = p.pad
+		return
+	}
+	e.pad = prefix + strings.Repeat(indent, 32)
+	lastPad.Store(&padStyle{prefix, indent, e.pad})
+}
+
+// newline starts a line at the current level.
+func (e *encoder) newline(b []byte) []byte {
+	b = append(b, '\n')
+	if n := len(e.prefix) + e.level*len(e.indent); n <= len(e.pad) {
+		return append(b, e.pad[:n]...)
+	}
+	b = append(b, e.prefix...)
+	for range e.level {
+		b = append(b, e.indent...)
+	}
+	return b
+}
+
+// comma writes what goes before an element or member. It always begins with a
+// comma: the first one of a container is overwritten by the opening bracket
+// afterwards, which in indented output leaves the bracket, a newline and the
+// lead of the first line.
+func (e *encoder) comma(b []byte) []byte {
+	if !e.pretty {
+		return append(b, ',')
+	}
+	return e.newline(append(b, ','))
+}
+
+// colon writes what separates a key from its value.
+func (e *encoder) colon(b []byte) []byte {
+	if !e.pretty {
+		return append(b, ':')
+	}
+	return append(b, ':', ' ')
+}
+
+// closer ends a container that had at least one element; the caller has
+// already stepped back out to the container's own level.
+func (e *encoder) closer(b []byte, c byte) []byte {
+	if e.pretty {
+		b = e.newline(b)
+	}
+	return append(b, c)
 }
 
 // scratch is working space for sorting map entries. Nested maps stack their
@@ -83,6 +147,34 @@ func Marshal(v any) ([]byte, error) {
 		encodeFallbacks.Add(1)
 		return json.Marshal(v)
 	}
+	return fitOutput(b, hint, last), nil
+}
+
+// MarshalIndent is like Marshal but applies Indent to format the output. The
+// layout is written as the value is encoded, not in a second pass.
+func MarshalIndent(v any, prefix, indent string) ([]byte, error) {
+	typ := (*eface)(unsafe.Pointer(&v)).typ
+	// Indented output has its own sizes, kept apart from the compact ones.
+	hint := &sizeHints[^uint8(uint64(uintptr(typ))*0x9E3779B97F4A7C15>>56)]
+	last := int(hint.Load())
+	if last == 0 {
+		last = 64
+	}
+
+	e := encoder{html: true}
+	e.layout(prefix, indent)
+	b, ok := e.iface(make([]byte, 0, last), v)
+	e.release(ok)
+	if !ok {
+		encodeFallbacks.Add(1)
+		return json.MarshalIndent(v, prefix, indent)
+	}
+	return fitOutput(b, hint, last), nil
+}
+
+// fitOutput records the size of an output for next time and returns it,
+// trimmed if it turned out far roomier than needed.
+func fitOutput(b []byte, hint *atomic.Uint32, last int) []byte {
 
 	// Rise to a longer output at once, decay toward shorter ones.
 	n := len(b)
@@ -95,7 +187,7 @@ func Marshal(v any) ([]byte, error) {
 		// Far too roomy to hand out; trim it.
 		b = append(make([]byte, 0, n), b...)
 	}
-	return b, nil
+	return b
 }
 
 // iface encodes the dynamic value of v.
@@ -247,7 +339,7 @@ func (e *encoder) value(b []byte, n *enode, p unsafe.Pointer, addr, quoted bool)
 		if raw == nil {
 			return append(b, "null"...), true
 		}
-		return appendCompact(b, raw, e.html, e.html || alwaysEscapeSeparators)
+		return e.embed(b, raw)
 	case eUnsupported:
 		return b, false
 	}
@@ -356,7 +448,19 @@ func (e *encoder) marshalJSON(b []byte, m json.Marshaler) ([]byte, bool) {
 	if err != nil {
 		return b, false
 	}
-	return appendCompact(b, out, e.html, e.html || alwaysEscapeSeparators)
+	return e.embed(b, out)
+}
+
+// embed appends raw, JSON from a marshaler or a RawMessage, compacted, and in
+// indented output laid out again at the current level.
+func (e *encoder) embed(b, raw []byte) ([]byte, bool) {
+	at := len(b)
+	b, ok := appendCompact(b, raw, e.html, e.html || alwaysEscapeSeparators)
+	if !ok || !e.pretty {
+		return b, ok
+	}
+	compact := append([]byte(nil), b[at:]...)
+	return appendIndent(b[:at], compact, e.prefix, e.indent, true, e.level)
 }
 
 func (e *encoder) marshalText(b []byte, m encoding.TextMarshaler) ([]byte, bool) {
@@ -388,16 +492,18 @@ func (e *encoder) listAny(b []byte, list []any) ([]byte, bool) {
 		return b, false
 	}
 	open := len(b)
+	e.level++
 	var ok bool
 	for _, v := range list {
-		b = append(b, ',')
+		b = e.comma(b)
 		if b, ok = e.iface(b, v); !ok {
 			return b, false
 		}
 	}
 	b[open] = '['
+	e.level--
 	e.depth--
-	return append(b, ']'), true
+	return e.closer(b, ']'), true
 }
 
 func (e *encoder) list(b []byte, n *enode, data unsafe.Pointer, length int, addr bool) ([]byte, bool) {
@@ -409,8 +515,9 @@ func (e *encoder) list(b []byte, n *enode, data unsafe.Pointer, length int, addr
 	}
 	elem, size := n.elem, n.elemSize
 
-	// Tight loops for element types without methods of their own.
-	if !elem.methods {
+	// Tight loops for element types without methods of their own. Indented
+	// output takes the general loop below.
+	if !elem.methods && !e.pretty {
 		open := len(b)
 		switch elem.kind {
 		case eString:
@@ -479,16 +586,18 @@ func (e *encoder) list(b []byte, n *enode, data unsafe.Pointer, length int, addr
 
 	// The leading comma of the first element is turned into the bracket.
 	open := len(b)
+	e.level++
 	var ok bool
 	for k := range length {
-		b = append(b, ',')
+		b = e.comma(b)
 		if b, ok = e.value(b, elem, unsafe.Add(data, uintptr(k)*size), addr, false); !ok {
 			return b, false
 		}
 	}
 	b[open] = '['
+	e.level--
 	e.depth--
-	return append(b, ']'), true
+	return e.closer(b, ']'), true
 }
 
 func (e *encoder) structure(b []byte, n *enode, p unsafe.Pointer, addr bool) ([]byte, bool) {
@@ -504,6 +613,8 @@ func (e *encoder) structure(b []byte, n *enode, p unsafe.Pointer, addr bool) ([]
 	// the opening brace afterwards.
 	open := len(b)
 	hot := n.hot
+	pretty := e.pretty
+	e.level++
 fields:
 	for i := range hot {
 		// h is the compact copy of what the loop needs; the full field is
@@ -533,7 +644,25 @@ fields:
 				continue
 			}
 		}
-		if at := len(b); h.klen[variant] != 0 && cap(b)-at >= 16 {
+		if pretty {
+			// The stored key is ,"name": with the opening quote of a
+			// string value folded in; here it goes on a line of its own
+			// with a space after the colon.
+			key := f.key
+			if html {
+				key = f.keyHTML
+			}
+			key = key[1:]
+			if h.fast == eString {
+				key = key[:len(key)-1]
+			}
+			b = e.comma(b)
+			b = append(b, key...)
+			b = append(b, ' ')
+			if h.fast == eString {
+				b = append(b, '"')
+			}
+		} else if at := len(b); h.klen[variant] != 0 && cap(b)-at >= 16 {
 			// One fixed 16-byte copy; what lies past the key is overwritten.
 			b = b[:at+16]
 			*(*[16]byte)(b[at:]) = h.key[variant]
@@ -600,11 +729,12 @@ fields:
 		}
 	}
 	e.depth--
+	e.level--
 	if len(b) == open {
 		return append(b, '{', '}'), true
 	}
 	b[open] = '{'
-	return append(b, '}'), true
+	return e.closer(b, '}'), true
 }
 
 // isEmpty implements omitempty: false, zero numbers, nil pointers and
@@ -686,13 +816,14 @@ func (e *encoder) mapStrAny(b []byte, m map[string]any) ([]byte, bool) {
 	sortOrder(s.order[first:], func(x, y int32) int { return strings.Compare(pairs[x].key, pairs[y].key) })
 
 	open := len(b)
+	e.level++
 	for i := first; i < first+len(m); i++ {
 		// Nested maps may reallocate the scratch slices, so index them
 		// afresh each time.
 		kv := s.pairs[start+int(s.order[i].idx)]
-		b = append(b, ',', '"')
+		b = append(e.comma(b), '"')
 		b = appendStringTail(b, kv.key, e.html)
-		b = append(b, ':')
+		b = e.colon(b)
 		var ok bool
 		if b, ok = e.iface(b, kv.val); !ok {
 			return b, false
@@ -702,7 +833,8 @@ func (e *encoder) mapStrAny(b []byte, m map[string]any) ([]byte, bool) {
 	clear(s.pairs[start:])
 	s.pairs, s.order = s.pairs[:start], s.order[:first]
 	e.depth--
-	return append(b, '}'), true
+	e.level--
+	return e.closer(b, '}'), true
 }
 
 // sortKey orders map entries by the eight key bytes that follow the prefix
@@ -841,16 +973,18 @@ func (e *encoder) mapStrStr(b []byte, m map[string]string) []byte {
 	sortOrder(s.order[first:], func(x, y int32) int { return strings.Compare(kv[x], kv[y]) })
 
 	open := len(b)
+	e.level++
 	for _, o := range s.order[first:] {
-		b = append(b, ',', '"')
+		b = append(e.comma(b), '"')
 		b = appendStringTail(b, kv[o.idx], e.html)
-		b = append(b, ':', '"')
+		b = append(e.colon(b), '"')
 		b = appendStringTail(b, kv[o.idx+1], e.html)
 	}
 	b[open] = '{'
 	clear(kv)
 	s.keys, s.order = s.keys[:start], s.order[:first]
-	return append(b, '}')
+	e.level--
+	return e.closer(b, '}')
 }
 
 // mapWords encodes a map with string-kind keys and an element of exactly as
@@ -897,14 +1031,15 @@ func mapWords[W any](e *encoder, b []byte, n *enode, m map[string]W) ([]byte, bo
 	sortOrder(s.order[first:], func(x, y int32) int { return strings.Compare(names[x], names[y]) })
 
 	open := len(b)
+	e.level++
 	ok := true
 	plainInt := n.elem.kind == eInt && !n.elem.methods
 	for j := range vals {
 		// Nested maps may reallocate the scratch slices; index them afresh.
 		idx := int(s.order[first+j].idx)
-		b = append(b, ',', '"')
+		b = append(e.comma(b), '"')
 		b = appendStringTail(b, s.keys[start+idx], e.html)
-		b = append(b, ':')
+		b = e.colon(b)
 		if plainInt {
 			b = appendInt(b, readInt(unsafe.Pointer(&vals[idx]), n.elem.size))
 			continue
@@ -923,7 +1058,8 @@ func mapWords[W any](e *encoder, b []byte, n *enode, m map[string]W) ([]byte, bo
 	}
 	b[open] = '{'
 	e.depth--
-	return append(b, '}'), true
+	e.level--
+	return e.closer(b, '}'), true
 }
 
 // wordMapsOK reports whether ranging over a map through map[string][N]uintptr
@@ -1057,12 +1193,13 @@ func (e *encoder) mapEntries(b []byte, n *enode, mv reflect.Value, ms *mapScratc
 	sortOrder(s.order[first:], func(x, y int32) int { return strings.Compare(names[x], names[y]) })
 
 	open := len(b)
+	e.level++
 	for j := range filled {
 		// Nested maps may reallocate the order scratch; index it afresh.
 		idx := int(s.order[first+j].idx)
-		b = append(b, ',', '"')
+		b = append(e.comma(b), '"')
 		b = appendStringTail(b, names[idx], e.html)
-		b = append(b, ':')
+		b = e.colon(b)
 		var ok bool
 		if b, ok = e.value(b, n.elem, unsafe.Add(vbase, uintptr(idx)*n.elemSize), false, false); !ok {
 			s.order = s.order[:first]
@@ -1071,7 +1208,8 @@ func (e *encoder) mapEntries(b []byte, n *enode, mv reflect.Value, ms *mapScratc
 	}
 	b[open] = '{'
 	s.order = s.order[:first]
-	return append(b, '}'), true
+	e.level--
+	return e.closer(b, '}'), true
 }
 
 // ifaceToAny converts the value of non-empty interface type t at p to an
