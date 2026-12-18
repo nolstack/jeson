@@ -181,6 +181,27 @@ func appendEscaped(dst []byte, s string, from int, html bool) []byte {
 				dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
 				i++
 			case escWide:
+				// Well-formed two- and three-byte characters, which is
+				// what text outside ASCII mostly consists of, are checked
+				// and copied here; the rest takes the general decoder.
+				if c >= 0xC2 && c <= 0xDF && i+1 < len(s) && s[i+1]&0xC0 == 0x80 {
+					dst = append(dst, c, s[i+1])
+					i += 2
+					continue
+				}
+				if c >= 0xE0 && c <= 0xEF && i+2 < len(s) {
+					c1, c2 := s[i+1], s[i+2]
+					// E0 must not encode what fits two bytes, ED must
+					// not encode a surrogate, and E2 80 A8/A9 are the
+					// separators escaped below.
+					if c1&0xC0 == 0x80 && c2&0xC0 == 0x80 &&
+						(c != 0xE0 || c1 >= 0xA0) && (c != 0xED || c1 < 0xA0) &&
+						(c != 0xE2 || c1 != 0x80 || c2&^1 != 0xA8) {
+						dst = append(dst, c, c1, c2)
+						i += 3
+						continue
+					}
+				}
 				r, size := utf8.DecodeRuneInString(s[i:])
 				switch {
 				case r == utf8.RuneError && size == 1:

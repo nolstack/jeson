@@ -637,6 +637,26 @@ func FuzzMarshal(f *testing.F) {
 	})
 }
 
+// TestStringEncodings runs every lead byte against continuation bytes at the
+// edges of what UTF-8 allows, in the middle of a string and at its end.
+func TestStringEncodings(t *testing.T) {
+	edges := []byte{0x00, 0x22, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xA8, 0xA9, 0xAA, 0xBF, 0xC0, 0xE2, 0xFF}
+	for lead := 0x80; lead <= 0xFF; lead++ {
+		for _, c1 := range edges {
+			for _, c2 := range edges {
+				seq := string([]byte{byte(lead), c1, c2})
+				for _, s := range []string{seq, "ab" + seq + "cdefghijkl", "abcdefghijkl" + seq, seq + seq + "x", seq[:2], "abcdefgh" + seq[:1]} {
+					want, _ := json.Marshal(s)
+					if got, _ := jeson.Marshal(s); string(got) != string(want) {
+						t.Fatalf("%q:\nwant %s\ngot  %s", s, want, got)
+					}
+				}
+			}
+		}
+	}
+	checkMarshal(t, "日本語のテキスト、ひらがな、カタカナ。Ünïcödé ελληνικά кириллица \u2028\u2029 😀 \xed\xa0\x80")
+}
+
 func FuzzMarshalScalars(f *testing.F) {
 	f.Add("plain", 1.5, int64(-3))
 	f.Add("<&>\u2028\xff\x00\"\\", 1e21, int64(math.MinInt64))
