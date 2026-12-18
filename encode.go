@@ -150,9 +150,38 @@ func (e *encoder) iface(b []byte, v any) ([]byte, bool) {
 		e.depth--
 		return b, ok
 	}
+	if n.kind == eMapWords && !n.methods {
+		// The map is read straight out of the interface.
+		return e.mapWordsAt(b, n, unsafe.Pointer(&ef.data))
+	}
 	w := new(unsafe.Pointer)
 	*w = ef.data
 	return e.value(b, n, unsafe.Pointer(w), false, false)
+}
+
+// mapWordsAt encodes the map at p with the mapWords that fits its element
+// size. The calls are direct on purpose: a func value would move e to the
+// heap.
+func (e *encoder) mapWordsAt(b []byte, n *enode, p unsafe.Pointer) ([]byte, bool) {
+	switch n.size {
+	case 1:
+		return mapWords(e, b, n, *(*map[string][1]uintptr)(p))
+	case 2:
+		return mapWords(e, b, n, *(*map[string][2]uintptr)(p))
+	case 3:
+		return mapWords(e, b, n, *(*map[string][3]uintptr)(p))
+	case 4:
+		return mapWords(e, b, n, *(*map[string][4]uintptr)(p))
+	case 5:
+		return mapWords(e, b, n, *(*map[string][5]uintptr)(p))
+	case 6:
+		return mapWords(e, b, n, *(*map[string][6]uintptr)(p))
+	case 7:
+		return mapWords(e, b, n, *(*map[string][7]uintptr)(p))
+	case 8:
+		return mapWords(e, b, n, *(*map[string][8]uintptr)(p))
+	}
+	return b, false
 }
 
 // value encodes the value of type n.rtype at p. addr says whether Go would
@@ -202,26 +231,7 @@ func (e *encoder) value(b []byte, n *enode, p unsafe.Pointer, addr, quoted bool)
 	case eMapStrStr:
 		return e.mapStrStr(b, *(*map[string]string)(p)), true
 	case eMapWords:
-		// Direct calls on purpose: a func value would move e to the heap.
-		switch n.size {
-		case 1:
-			return mapWords[[1]uintptr](e, b, n, p)
-		case 2:
-			return mapWords[[2]uintptr](e, b, n, p)
-		case 3:
-			return mapWords[[3]uintptr](e, b, n, p)
-		case 4:
-			return mapWords[[4]uintptr](e, b, n, p)
-		case 5:
-			return mapWords[[5]uintptr](e, b, n, p)
-		case 6:
-			return mapWords[[6]uintptr](e, b, n, p)
-		case 7:
-			return mapWords[[7]uintptr](e, b, n, p)
-		case 8:
-			return mapWords[[8]uintptr](e, b, n, p)
-		}
-		return e.mapReflect(b, n, p)
+		return e.mapWordsAt(b, n, p)
 	case eMap:
 		return e.mapReflect(b, n, p)
 	case eBytes:
@@ -852,8 +862,7 @@ func (e *encoder) mapStrStr(b []byte, m map[string]string) []byte {
 // The elements are copied into W values, which the garbage collector does not
 // scan. That is safe because the map itself keeps everything they refer to
 // alive for the duration of the call.
-func mapWords[W any](e *encoder, b []byte, n *enode, p unsafe.Pointer) ([]byte, bool) {
-	m := *(*map[string]W)(p)
+func mapWords[W any](e *encoder, b []byte, n *enode, m map[string]W) ([]byte, bool) {
 	if m == nil {
 		return append(b, "null"...), true
 	}

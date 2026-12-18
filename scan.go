@@ -133,23 +133,27 @@ func (d *decoder) skip(i int) (int, error) {
 	return i, errBail
 }
 
-// shortString returns the index after the string that opens at s[i] when its
-// closing quote lies within the next eight bytes and nothing before it needs
-// a closer look; otherwise it returns i.
-func (d *decoder) shortString(i int) int {
-	s := d.s
-	if i+9 > len(s) {
-		return i
-	}
-	w := load64(s, i+1)
+// stringMask marks the bytes of w that end or interrupt a plain string: a
+// quote, a backslash or a control byte. Only the lowest mark is reliable.
+func stringMask(w uint64) uint64 {
 	q := w ^ (lsb * '"')
 	b := w ^ (lsb * '\\')
-	if m := ((q-lsb)&^q | (b-lsb)&^b | (w-lsb*0x20)&^w) & msb; m != 0 {
-		if k := i + 1 + bits.TrailingZeros64(m)>>3; s[k] == '"' {
-			return k + 1
-		}
+	return ((q-lsb)&^q | (b-lsb)&^b | (w-lsb*0x20)&^w) & msb
+}
+
+// escapeMask marks the bytes of w that a copy has to look at: '<', '>' and
+// '&' for html, non-ASCII bytes for seps. It may mark more than those.
+func escapeMask(w uint64, html, seps bool) uint64 {
+	var m uint64
+	if html {
+		lg := (w | lsb*0x02) ^ (lsb * '>')
+		amp := w ^ (lsb * '&')
+		m = (lg-lsb)&^lg | (amp-lsb)&^amp
 	}
-	return i
+	if seps {
+		m |= w
+	}
+	return m & msb
 }
 
 // gap skips whitespace between tokens. When the scan is also copying its
@@ -226,11 +230,22 @@ value:
 	case c == '"':
 		// Most strings here are short: settle those with one word.
 		st = i
-		i = d.shortString(i)
-		if i == st {
-			if i, err = d.skipString(i + 1); err != nil {
-				return i, err
+		if i+9 <= len(s) {
+			w := load64(s, i+1)
+			if m := stringMask(w); m != 0 {
+				if k := bits.TrailingZeros64(m) >> 3; s[i+1+k] == '"' {
+					i += k + 2
+					// The same word shows whether the copy has anything
+					// to escape in the bytes before the quote.
+					if d.escape && escapeMask(w, d.html, d.seps)&(1<<(8*k)-1) != 0 {
+						d.rewrite(st, i)
+					}
+					break
+				}
 			}
+		}
+		if i, err = d.skipString(i + 1); err != nil {
+			return i, err
 		}
 		if d.escape {
 			d.rewrite(st, i)
@@ -305,15 +320,21 @@ value:
 			return i, err
 		}
 	case c == 't':
-		if i, err = d.literal(i, "true"); err != nil {
+		if i+4 <= len(s) && s[i:i+4] == "true" {
+			i += 4
+		} else if i, err = d.literal(i, "true"); err != nil {
 			return i, err
 		}
 	case c == 'f':
-		if i, err = d.literal(i, "false"); err != nil {
+		if i+5 <= len(s) && s[i:i+5] == "false" {
+			i += 5
+		} else if i, err = d.literal(i, "false"); err != nil {
 			return i, err
 		}
 	case c == 'n':
-		if i, err = d.literal(i, "null"); err != nil {
+		if i+4 <= len(s) && s[i:i+4] == "null" {
+			i += 4
+		} else if i, err = d.literal(i, "null"); err != nil {
 			return i, err
 		}
 	default:
@@ -372,15 +393,25 @@ key:
 		return i, errBail
 	}
 	st = i
-	i = d.shortString(i)
-	if i == st {
-		if i, err = d.skipString(i + 1); err != nil {
-			return i, err
+	if i+9 <= len(s) {
+		w := load64(s, i+1)
+		if m := stringMask(w); m != 0 {
+			if k := bits.TrailingZeros64(m) >> 3; s[i+1+k] == '"' {
+				i += k + 2
+				if d.escape && escapeMask(w, d.html, d.seps)&(1<<(8*k)-1) != 0 {
+					d.rewrite(st, i)
+				}
+				goto colon
+			}
 		}
+	}
+	if i, err = d.skipString(i + 1); err != nil {
+		return i, err
 	}
 	if d.escape {
 		d.rewrite(st, i)
 	}
+colon:
 	if i < len(s) && s[i] <= ' ' {
 		i = d.gap(i)
 	}
