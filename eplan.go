@@ -26,6 +26,7 @@ const (
 	eMap
 	eMapStrAny
 	eMapStrStr
+	eMapWords
 	eStruct
 	ePtr
 	eAny
@@ -228,6 +229,14 @@ func ecompileMap(t reflect.Type, n *enode) {
 		n.kind = eMapStrAny
 	case mapStrStrType:
 		n.kind = eMapStrStr
+	default:
+		// A string-keyed map whose element is a whole number of words is
+		// laid out like map[string][N]uintptr and can be ranged over as
+		// one, if this Go version passed the check for that.
+		if size := t.Elem().Size(); wordMapsOK && n.keyKind == keyString &&
+			size >= 8 && size <= 64 && size%8 == 0 && unsafe.Sizeof(uintptr(0)) == 8 {
+			n.kind, n.size = eMapWords, uint8(size/8)
+		}
 	}
 }
 

@@ -201,6 +201,27 @@ func (e *encoder) value(b []byte, n *enode, p unsafe.Pointer, addr, quoted bool)
 		return e.mapStrAny(b, *(*map[string]any)(p))
 	case eMapStrStr:
 		return e.mapStrStr(b, *(*map[string]string)(p)), true
+	case eMapWords:
+		// Direct calls on purpose: a func value would move e to the heap.
+		switch n.size {
+		case 1:
+			return mapWords[[1]uintptr](e, b, n, p)
+		case 2:
+			return mapWords[[2]uintptr](e, b, n, p)
+		case 3:
+			return mapWords[[3]uintptr](e, b, n, p)
+		case 4:
+			return mapWords[[4]uintptr](e, b, n, p)
+		case 5:
+			return mapWords[[5]uintptr](e, b, n, p)
+		case 6:
+			return mapWords[[6]uintptr](e, b, n, p)
+		case 7:
+			return mapWords[[7]uintptr](e, b, n, p)
+		case 8:
+			return mapWords[[8]uintptr](e, b, n, p)
+		}
+		return e.mapReflect(b, n, p)
 	case eMap:
 		return e.mapReflect(b, n, p)
 	case eBytes:
@@ -772,6 +793,97 @@ func (e *encoder) mapStrStr(b []byte, m map[string]string) []byte {
 	s.keys, s.order = s.keys[:start], s.order[:first]
 	return append(b, '}')
 }
+
+// mapWords encodes a map with string-kind keys and an element of exactly as
+// many machine words as W has, by ranging over it as a map[string]W. Key and
+// element sizes are all that the layout of a map's storage depends on, so the
+// two types store their entries identically; wordMapsOK confirms that for the
+// running Go version.
+//
+// The elements are copied into W values, which the garbage collector does not
+// scan. That is safe because the map itself keeps everything they refer to
+// alive for the duration of the call.
+func mapWords[W any](e *encoder, b []byte, n *enode, p unsafe.Pointer) ([]byte, bool) {
+	m := *(*map[string]W)(p)
+	if m == nil {
+		return append(b, "null"...), true
+	}
+	if len(m) == 0 {
+		return append(b, '{', '}'), true
+	}
+	if e.depth++; e.depth > maxEncodeDepth {
+		return b, false
+	}
+	held, _ := n.maps.Get().(*[]W)
+	if held == nil {
+		held = new([]W)
+	}
+	vals := (*held)[:0]
+
+	s := e.space()
+	start, first := len(s.keys), len(s.order)
+	shared := -1
+	for k, v := range m {
+		if shared < 0 {
+			shared = len(k)
+		} else {
+			shared = commonPrefix(s.keys[start], k, shared)
+		}
+		s.keys = append(s.keys, k)
+		vals = append(vals, v)
+	}
+	names := s.keys[start:]
+	for i, name := range names {
+		s.order = append(s.order, sortKey{keyPrefix(name[shared:]), int32(i)})
+	}
+	sortOrder(s.order[first:], func(x, y int32) int { return strings.Compare(names[x], names[y]) })
+
+	open := len(b)
+	ok := true
+	for j := range vals {
+		// Nested maps may reallocate the scratch slices; index them afresh.
+		idx := int(s.order[first+j].idx)
+		b = append(b, ',', '"')
+		b = appendStringTail(b, s.keys[start+idx], e.html)
+		b = append(b, ':')
+		if b, ok = e.value(b, n.elem, unsafe.Pointer(&vals[idx]), false, false); !ok {
+			break
+		}
+	}
+	clear(s.keys[start:])
+	s.keys, s.order = s.keys[:start], s.order[:first]
+	clear(vals)
+	*held = vals[:0]
+	n.maps.Put(held)
+	if !ok {
+		return b, false
+	}
+	b[open] = '{'
+	e.depth--
+	return append(b, '}'), true
+}
+
+// wordMapsOK reports whether ranging over a map through map[string][N]uintptr
+// yields its entries in this Go version. If it ever does not, such maps go
+// through reflect instead.
+var wordMapsOK = func() bool {
+	type key string
+	type elem struct {
+		p *int
+		n int
+	}
+	one, two := 1, 2
+	want := map[key]elem{"alpha": {&one, 11}, "beta": {&two, 22}, "gamma": {nil, 33}}
+	seen := 0
+	for k, v := range *(*map[string][2]uintptr)(unsafe.Pointer(&want)) {
+		w, ok := want[key(k)]
+		if !ok || uintptr(unsafe.Pointer(w.p)) != v[0] || uintptr(w.n) != v[1] {
+			return false
+		}
+		seen++
+	}
+	return seen == len(want)
+}()
 
 // mapScratch holds a map's entries copied out into two typed arrays, so that
 // they can be sorted and their values read through pointers. It is reused

@@ -395,6 +395,50 @@ func TestBlockAllocation(t *testing.T) {
 	}
 }
 
+// TestWordMaps covers string-keyed maps of every element size that is ranged
+// over directly, with elements that hold pointers.
+func TestWordMaps(t *testing.T) {
+	if !jeson.WordMapsOK() {
+		t.Log("direct map iteration is disabled on this Go version; maps go through reflect")
+	}
+	type two struct {
+		P *int
+		N int
+	}
+	type five struct {
+		S string
+		L []int
+	}
+	type eight struct {
+		A, B string
+		C, D *two
+		E    map[string]int
+		F    any
+	}
+	seven := 7
+	fill := func(n int) []any {
+		w1, w2, w3, w5, w8 := map[myStr]*two{}, map[string]two{}, map[string][]string{}, map[myStr]five{}, map[string]eight{}
+		nested := map[string]map[string]int{}
+		for i := range n {
+			k := fmt.Sprintf("key-%03d", (i*7919)%1000)
+			w1[myStr(k)] = &two{&seven, i}
+			w2[k] = two{&seven, i}
+			w3[k] = []string{k, "<&>"}
+			w5[myStr(k)] = five{k, []int{i}}
+			w8[k] = eight{A: k, C: &two{nil, i}, E: map[string]int{k: i}, F: i}
+			nested[k] = map[string]int{"b": i, "a": -i}
+		}
+		return []any{w1, w2, w3, w5, w8, nested, &w8}
+	}
+	for _, n := range []int{0, 1, 2, 9, 60, 400} {
+		for _, v := range fill(n) {
+			checkMarshal(t, v)
+			runtime.GC()
+			checkMarshal(t, v)
+		}
+	}
+}
+
 func TestMarshalIndent(t *testing.T) {
 	for _, v := range []any{map[string]any{"a": []int{1, 2}, "b": edge{S: "<x>"}}, []any{}, nil, failM{}} {
 		want, wantErr := json.MarshalIndent(v, ">", "  ")
