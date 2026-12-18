@@ -21,11 +21,12 @@ import (
 //     the gap between neighbouring floats away, that is when c*2^s differs
 //     from N by less than 10^k/2.
 //
-// The shortest decimal is found from the long end. If any decimal of fifteen
-// digits or fewer reads back as abs, the nearest fifteen-digit one does and is
-// that decimal followed by zeros, since floats are spaced closer than
-// fifteen-digit decimals are. Otherwise the nearest sixteen-digit one is
-// tried, and otherwise it takes seventeen.
+// The shortest decimal is found from the long end. If the nearest
+// sixteen-digit decimal does not read back, none of sixteen digits or fewer
+// does, and it takes seventeen. If it does, a shorter one may: any decimal of
+// fifteen digits or fewer that reads back is the nearest fifteen-digit one
+// with its trailing zeros dropped, since floats are spaced closer than
+// fifteen-digit decimals are.
 //
 // Left to strconv: a mantissa of all zeros, where the float below is closer
 // than the one above and "nearest" no longer decides; and any exact tie, in
@@ -65,7 +66,31 @@ func appendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
 	rest := lo & (1<<s - 1) // what was shifted out, in units of 1/2^s
 	reach := pow10u[k] / 2
 
-	// Fifteen digits, rounded to nearest from the exact value.
+	// Sixteen digits first, rounded to nearest from the exact value: most
+	// floats that get here need all seventeen, and if the nearest
+	// sixteen-digit decimal does not read back, no shorter one does.
+	q16, r := n17/10, n17%10
+	switch {
+	case r > 5 || r == 5 && rest != 0:
+		q16++
+	case r == 5:
+		return dst, false
+	}
+	switch readsBack(q16*10, hi, lo, s, reach) {
+	case 0:
+		// Seventeen.
+		switch half := uint64(1) << (s - 1); {
+		case rest > half:
+			n17++
+		case rest == half:
+			return dst, false
+		}
+		return appendScaled(dst, neg, n17, k), true
+	case -1:
+		return dst, false
+	}
+
+	// Sixteen read back; fifteen or fewer may too.
 	q, r := n17/100, n17%100
 	switch {
 	case r > 50 || r == 50 && rest != 0:
@@ -74,43 +99,20 @@ func appendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
 		return dst, false
 	}
 	switch readsBack(q*100, hi, lo, s, reach) {
-	case 1:
-		scale := k - 2
-		for q%10 == 0 {
-			q /= 10
-			scale--
-		}
-		if scale < 1 {
-			return dst, false
-		}
-		return appendScaled(dst, neg, q, scale), true
+	case 0:
+		return appendScaled(dst, neg, q16, k-1), true
 	case -1:
 		return dst, false
 	}
-
-	// Sixteen.
-	q, r = n17/10, n17%10
-	switch {
-	case r > 5 || r == 5 && rest != 0:
-		q++
-	case r == 5:
+	scale := k - 2
+	for q%10 == 0 {
+		q /= 10
+		scale--
+	}
+	if scale < 1 {
 		return dst, false
 	}
-	switch readsBack(q*10, hi, lo, s, reach) {
-	case 1:
-		return appendScaled(dst, neg, q, k-1), true
-	case -1:
-		return dst, false
-	}
-
-	// Seventeen.
-	switch half := uint64(1) << (s - 1); {
-	case rest > half:
-		n17++
-	case rest == half:
-		return dst, false
-	}
-	return appendScaled(dst, neg, n17, k), true
+	return appendScaled(dst, neg, q, scale), true
 }
 
 // readsBack compares c*2^s with the 128-bit number hi:lo. It returns 1 if they

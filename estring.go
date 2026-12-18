@@ -478,28 +478,48 @@ func appendShortDecimal(dst []byte, f, abs float64) ([]byte, bool) {
 }
 
 // appendScaled appends n with a decimal point before its last k digits.
+//
+// The digits are written in place, two at a time from the right, as one run
+// padded with zeros to at least one digit before the point; the digits before
+// the point are then moved left by one to make room for it.
 func appendScaled(dst []byte, neg bool, n uint64, k int) []byte {
-	var tmp [24]byte
-	i := len(tmp)
-	for ; k > 0; k-- {
-		i--
-		tmp[i] = byte('0' + n%10)
-		n /= 10
-	}
-	i--
-	tmp[i] = '.'
-	for {
-		i--
-		tmp[i] = byte('0' + n%10)
-		if n /= 10; n == 0 {
-			break
-		}
-	}
+	whole := max(decimalLen(n)-k, 1)
+	size := whole + 1 + k
+	at := len(dst)
 	if neg {
-		i--
-		tmp[i] = '-'
+		dst = append(dst, '-')
+		at++
 	}
-	return append(dst, tmp[i:]...)
+	if cap(dst)-at < size {
+		dst = slices.Grow(dst, size)
+	}
+	dst = dst[:at+size]
+	out := dst[at:]
+	i := size
+	for ; i > 2; i -= 2 {
+		q := n / 100
+		r := (n - q*100) * 2
+		out[i-2], out[i-1] = digitPairs[r], digitPairs[r+1]
+		n = q
+	}
+	if i == 2 {
+		out[1] = byte('0' + n)
+	}
+	for j := 0; j < whole; j++ {
+		out[j] = out[j+1]
+	}
+	out[whole] = '.'
+	return dst
+}
+
+// decimalLen returns the number of decimal digits of u, taking zero to have
+// none. 1233/4096 approximates log10(2), which gives the count or one less.
+func decimalLen(u uint64) int {
+	n := bits.Len64(u) * 1233 >> 12
+	if u >= pow10u[n] {
+		n++
+	}
+	return n
 }
 
 // appendShortDecimal32 is appendShortDecimal for a float32 held in f. It stops

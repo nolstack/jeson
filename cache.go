@@ -1,7 +1,6 @@
 package jeson
 
 import (
-	"math/bits"
 	"slices"
 	"sync/atomic"
 	"unsafe"
@@ -54,13 +53,19 @@ func appendUint(b []byte, u uint64) []byte {
 	if u < 100 {
 		return append(b, digitPairs[u*2], digitPairs[u*2+1])
 	}
-	// The digits are written in place, from the right, once their number
-	// is known: 1233/4096 approximates log10(2), which gives the count or
-	// one more than it.
-	n := bits.Len64(u) * 1233 >> 12
-	if u >= pow10u[n] {
-		n++
+	if u < 10000 {
+		// Three or four digits: the two pairs, the first without its
+		// leading zero.
+		q := u / 100
+		r := (u - q*100) * 2
+		if q < 10 {
+			return append(b, byte('0'+q), digitPairs[r], digitPairs[r+1])
+		}
+		return append(b, digitPairs[q*2], digitPairs[q*2+1], digitPairs[r], digitPairs[r+1])
 	}
+	// The digits are written in place, from the right, once their number
+	// is known.
+	n := decimalLen(u)
 	at := len(b)
 	if cap(b)-at < n {
 		b = slices.Grow(b, n)
