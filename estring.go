@@ -45,20 +45,13 @@ func init() {
 	}
 }
 
-// dirtyMask sets the high bit of each byte in w that needs attention: a
-// control byte, quote, backslash or non-ASCII byte, and with html set '<', '>'
-// or '&' as well. Bytes above the first marked one may be marked spuriously;
-// the lowest mark is always right.
+// dirtyPlain and dirtyHTML set the high bit of each byte in w that needs
+// attention: a control byte, quote, backslash or non-ASCII byte, and for
+// dirtyHTML '<', '>' or '&' as well. Bytes above the first marked one may be
+// marked spuriously; the lowest mark is always right.
 //
-// The two halves are kept apart, each small enough to be inlined into the
+// They are two functions so that each is small enough to be inlined into the
 // loops that test a word at a time.
-func dirtyMask(w uint64, html bool) uint64 {
-	if html {
-		return dirtyHTML(w)
-	}
-	return dirtyPlain(w)
-}
-
 func dirtyPlain(w uint64) uint64 {
 	b := w ^ (lsb * '\\')
 	q := w ^ (lsb * '"')
@@ -137,76 +130,108 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 // appendEscaped appends s[from:], which needs escaping somewhere, and the
 // closing quote.
 func appendEscaped(dst []byte, s string, from int, html bool) []byte {
-	safe := &plainSafe
-	if html {
-		safe = &htmlSafe
-	}
 	i := from
-	for i < len(s) {
-		if i+8 <= len(s) {
-			if cap(dst)-len(dst) < 8 {
-				dst = slices.Grow(dst, len(s)-i+8)
-			}
-			// Copy a whole word, then keep only the bytes before the first
-			// one that needs handling.
+	for {
+		// Room for the rest if nothing more in it needs escaping, plus the
+		// word that is copied whole before being cut back.
+		if need := len(s) - i + 16; cap(dst)-len(dst) < need {
+			dst = slices.Grow(dst, need)
+		}
+		// A stretch that needs nothing: copied a word at a time, the last
+		// word cut back to the bytes before the first one to handle.
+		for i+8 <= len(s) {
 			w := load64(s, i)
 			at := len(dst)
 			dst = dst[:at+8]
 			binary.LittleEndian.PutUint64(dst[at:], w)
-			m := dirtyMask(w, html)
-			if m == 0 {
-				i += 8
-				continue
+			var m uint64
+			if html {
+				m = dirtyHTML(w)
+			} else {
+				m = dirtyPlain(w)
 			}
-			k := bits.TrailingZeros64(m) >> 3
-			dst = dst[:at+k]
-			i += k
+			if m != 0 {
+				k := bits.TrailingZeros64(m) >> 3
+				dst = dst[:at+k]
+				i += k
+				break
+			}
+			i += 8
 		}
-		c := s[i]
-		if c < utf8.RuneSelf {
-			if safe[c] {
+		if i >= len(s) {
+			break
+		}
+		// The bytes to handle, which in text often come several in a row,
+		// and the plain ones of a tail shorter than a word.
+		for i < len(s) {
+			c := s[i]
+			how := escapes[c]
+			if how == escNone || how == escHTML && !html {
+				if i+8 <= len(s) {
+					break
+				}
 				dst = append(dst, c)
 				i++
 				continue
 			}
-			switch c {
-			case '"', '\\':
-				dst = append(dst, '\\', c)
-			case '\b':
-				dst = append(dst, '\\', 'b')
-			case '\f':
-				dst = append(dst, '\\', 'f')
-			case '\n':
-				dst = append(dst, '\\', 'n')
-			case '\r':
-				dst = append(dst, '\\', 'r')
-			case '\t':
-				dst = append(dst, '\\', 't')
-			default:
+			switch how {
+			case escHTML, escControl:
 				dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
+				i++
+			case escWide:
+				r, size := utf8.DecodeRuneInString(s[i:])
+				switch {
+				case r == utf8.RuneError && size == 1:
+					if escapeBadUTF8 {
+						dst = append(dst, '\\', 'u', 'f', 'f', 'f', 'd')
+					} else {
+						dst = append(dst, 0xEF, 0xBF, 0xBD)
+					}
+				case r == 0x2028 || r == 0x2029:
+					// Line and paragraph separators are valid JSON but
+					// break JavaScript string literals.
+					dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[r&0xF])
+				default:
+					dst = append(dst, s[i:i+size]...)
+				}
+				i += size
+			default:
+				// A two-character escape; how is its second character.
+				dst = append(dst, '\\', how)
+				i++
 			}
-			i++
-			continue
 		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		switch {
-		case r == utf8.RuneError && size == 1:
-			if escapeBadUTF8 {
-				dst = append(dst, '\\', 'u', 'f', 'f', 'f', 'd')
-			} else {
-				dst = append(dst, 0xEF, 0xBF, 0xBD)
-			}
-		case r == 0x2028 || r == 0x2029:
-			// Line and paragraph separators are valid JSON but break
-			// JavaScript string literals.
-			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[r&0xF])
-		default:
-			dst = append(dst, s[i:i+size]...)
+		if i >= len(s) {
+			break
 		}
-		i += size
 	}
 	return append(dst, '"')
 }
+
+// escapes says how each byte is written inside a JSON string: as it is, as
+// \u00XX, as part of a multi-byte character to look at, or, for any other
+// value, as a backslash followed by that value.
+var escapes = func() (t [256]byte) {
+	for c := range t {
+		switch {
+		case c < 0x20:
+			t[c] = escControl
+		case c >= utf8.RuneSelf:
+			t[c] = escWide
+		}
+	}
+	t['<'], t['>'], t['&'] = escHTML, escHTML, escHTML
+	t['"'], t['\\'] = '"', '\\'
+	t['\b'], t['\f'], t['\n'], t['\r'], t['\t'] = 'b', 'f', 'n', 'r', 't'
+	return t
+}()
+
+const (
+	escNone    = iota
+	escHTML    // \u00XX, with HTML escaping only
+	escControl // \u00XX
+	escWide    // not ASCII
+)
 
 // plainScalar reports whether src is a short scalar that is certainly valid
 // and is written out unchanged under every escaping rule: a string of plain
