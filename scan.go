@@ -300,8 +300,16 @@ value:
 		// A plain integer is scanned in place; anything more goes through
 		// skipNumber.
 		j := i + 1
-		for j < len(s) && s[j]-'0' <= 9 {
-			j++
+		if j+8 <= len(s) {
+			// Eight bytes at once: the lowest mark is the first byte
+			// that is not a digit.
+			if m := nonDigits(load64(s, j)); m != 0 {
+				j += bits.TrailingZeros64(m) >> 3
+			} else {
+				j = digitsEnd(s, j+8)
+			}
+		} else {
+			j = digitsEnd(s, j)
 		}
 		if j < len(s) && s[j] != '.' && s[j]|0x20 != 'e' {
 			i = j
@@ -611,6 +619,13 @@ func digitsEnd(s string, i int) int {
 		i++
 	}
 	return i
+}
+
+// nonDigits sets the high bit of each byte in w that is not an ASCII digit.
+// Bytes above the first marked one may be marked spuriously; the lowest mark
+// is always right.
+func nonDigits(w uint64) uint64 {
+	return ((w + lsb*0x46) | (w - lsb*0x30)) & msb
 }
 
 // skipObject validates an object whose opening brace is at s[i-1].
