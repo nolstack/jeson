@@ -54,6 +54,9 @@ type enode struct {
 	methods                    bool
 	addrM, valM, addrTM, valTM bool
 
+	// plainPtr: a pointer to a struct, neither with marshaling methods.
+	plainPtr bool
+
 	elem     *enode
 	elemSize uintptr
 	length   int
@@ -174,6 +177,9 @@ func ecompile(t reflect.Type) *enode {
 	case reflect.Pointer:
 		n.kind = ePtr
 		n.elem = ecompile(t.Elem())
+		// Decided from the type: in a recursive type the struct's node is
+		// not filled in yet at this point.
+		n.plainPtr = !n.methods && t.Elem().Kind() == reflect.Struct && !marshals(t.Elem())
 	case reflect.Slice:
 		n.kind = eSlice
 		n.elem = ecompile(t.Elem())

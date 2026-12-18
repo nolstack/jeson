@@ -45,50 +45,33 @@ func init() {
 	}
 }
 
-// cleanWord reports whether none of the eight bytes in w needs attention:
-// no control byte, quote, backslash or non-ASCII byte, and with html set no
-// '<', '>' or '&' either.
-func cleanWord(w uint64, html bool) bool { return dirtyMask(w, html) == 0 }
-
-// dirtyMask sets the high bit of each byte in w that needs attention. Bytes
-// above the first marked one may be marked spuriously; the lowest mark is
-// always right.
+// dirtyMask sets the high bit of each byte in w that needs attention: a
+// control byte, quote, backslash or non-ASCII byte, and with html set '<', '>'
+// or '&' as well. Bytes above the first marked one may be marked spuriously;
+// the lowest mark is always right.
+//
+// The two halves are kept apart, each small enough to be inlined into the
+// loops that test a word at a time.
 func dirtyMask(w uint64, html bool) uint64 {
-	b := w ^ (lsb * '\\')
 	if html {
-		// Two tests cover four bytes: '"' and '&' differ only in bit 2, '<'
-		// and '>' only in bit 1.
-		qa := (w | lsb*0x04) ^ (lsb * '&')
-		lg := (w | lsb*0x02) ^ (lsb * '>')
-		return ((qa-lsb)&^qa | (lg-lsb)&^lg | (b-lsb)&^b | (w-lsb*0x20)&^w | w) & msb
+		return dirtyHTML(w)
 	}
+	return dirtyPlain(w)
+}
+
+func dirtyPlain(w uint64) uint64 {
+	b := w ^ (lsb * '\\')
 	q := w ^ (lsb * '"')
 	return ((q-lsb)&^q | (b-lsb)&^b | (w-lsb*0x20)&^w | w) & msb
 }
 
-// cleanString reports whether s can be copied into a JSON string as it is.
-func cleanString(s string, html bool) bool {
-	n := len(s)
-	if n >= 8 {
-		i := 0
-		for ; i+8 <= n; i += 8 {
-			if !cleanWord(load64(s, i), html) {
-				return false
-			}
-		}
-		// The tail is covered by one word overlapping the previous one.
-		return i == n || cleanWord(load64(s, n-8), html)
-	}
-	safe := &plainSafe
-	if html {
-		safe = &htmlSafe
-	}
-	for i := 0; i < n; i++ {
-		if c := s[i]; c >= utf8.RuneSelf || !safe[c] {
-			return false
-		}
-	}
-	return true
+func dirtyHTML(w uint64) uint64 {
+	b := w ^ (lsb * '\\')
+	// Two tests cover four bytes: '"' and '&' differ only in bit 2, '<' and
+	// '>' only in bit 1.
+	qa := (w | lsb*0x04) ^ (lsb * '&')
+	lg := (w | lsb*0x02) ^ (lsb * '>')
+	return ((qa-lsb)&^qa | (lg-lsb)&^lg | (b-lsb)&^b | (w-lsb*0x20)&^w | w) & msb
 }
 
 // appendString appends s as a quoted JSON string.
@@ -110,7 +93,7 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 	i := 0
 	for ; i+8 <= n; i += 8 {
 		w := load64(s, i)
-		if dirtyMask(w, html) != 0 {
+		if (html && dirtyHTML(w) != 0) || (!html && dirtyPlain(w) != 0) {
 			return appendEscaped(dst[:off+i], s, i, html)
 		}
 		binary.LittleEndian.PutUint64(out[i:], w)
@@ -119,7 +102,7 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 		if n >= 8 {
 			// Finish with one word overlapping the bytes already copied.
 			w := load64(s, n-8)
-			if dirtyMask(w, html) != 0 {
+			if (html && dirtyHTML(w) != 0) || (!html && dirtyPlain(w) != 0) {
 				return appendEscaped(dst[:off+i], s, i, html)
 			}
 			binary.LittleEndian.PutUint64(out[n-8:], w)
@@ -128,7 +111,7 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 			lo := uint32(s[0]) | uint32(s[1])<<8 | uint32(s[2])<<16 | uint32(s[3])<<24
 			t := s[n-4:]
 			hi := uint32(t[0]) | uint32(t[1])<<8 | uint32(t[2])<<16 | uint32(t[3])<<24
-			if dirtyMask(uint64(lo)|uint64(hi)<<32, html) != 0 {
+			if w := uint64(lo) | uint64(hi)<<32; (html && dirtyHTML(w) != 0) || (!html && dirtyPlain(w) != 0) {
 				return appendEscaped(dst[:off], s, 0, html)
 			}
 			binary.LittleEndian.PutUint32(out, lo)

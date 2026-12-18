@@ -210,6 +210,16 @@ func (e *encoder) iface(b []byte, v any) ([]byte, bool) {
 		return e.listAny(b, *(*[]any)(ef.data))
 	}
 	n := elookup(ef.typ, v)
+	if n.plainPtr && ef.data != nil {
+		// A pointer to a plain struct, the usual argument, goes straight
+		// to its fields.
+		if e.depth++; e.depth > maxEncodeDepth {
+			return b, false
+		}
+		b, ok := e.structure(b, n.elem, ef.data, true)
+		e.depth--
+		return b, ok
+	}
 	if n.methods {
 		// A value in an interface is not addressable, so only methods in
 		// its own method set apply, and v already has those.
@@ -620,12 +630,12 @@ fields:
 		// h is the compact copy of what the loop needs; the full field is
 		// only consulted for the less common cases.
 		h := &hot[i]
-		f := &n.fields[i]
 		var fp unsafe.Pointer
 		faddr := addr
 		if !h.slow {
 			fp = unsafe.Add(p, uintptr(h.offset))
 		} else {
+			f := &n.fields[i]
 			fp = p
 			if f.hops != nil {
 				for k := range f.hops {
@@ -648,9 +658,9 @@ fields:
 			// The stored key is ,"name": with the opening quote of a
 			// string value folded in; here it goes on a line of its own
 			// with a space after the colon.
-			key := f.key
+			key := n.fields[i].key
 			if html {
-				key = f.keyHTML
+				key = n.fields[i].keyHTML
 			}
 			key = key[1:]
 			if h.fast == eString {
@@ -668,9 +678,9 @@ fields:
 			*(*[16]byte)(b[at:]) = h.key[variant]
 			b = b[:at+int(h.klen[variant])]
 		} else if html {
-			b = append(b, f.keyHTML...)
+			b = append(b, n.fields[i].keyHTML...)
 		} else {
-			b = append(b, f.key...)
+			b = append(b, n.fields[i].key...)
 		}
 		switch h.fast {
 		case eString:
@@ -698,7 +708,7 @@ fields:
 			}
 		case eStruct:
 			var ok bool
-			if b, ok = e.structure(b, f.node, fp, faddr); !ok {
+			if b, ok = e.structure(b, n.fields[i].node, fp, faddr); !ok {
 				return b, false
 			}
 		case ePtrStruct:
@@ -708,7 +718,7 @@ fields:
 				continue
 			}
 			var ok bool
-			if b, ok = e.structure(b, f.node.elem, ptr, true); !ok {
+			if b, ok = e.structure(b, n.fields[i].node.elem, ptr, true); !ok {
 				return b, false
 			}
 		case eSlice:
@@ -718,12 +728,12 @@ fields:
 				continue
 			}
 			var ok bool
-			if b, ok = e.list(b, f.node, h.data, h.len, true); !ok {
+			if b, ok = e.list(b, n.fields[i].node, h.data, h.len, true); !ok {
 				return b, false
 			}
 		default:
 			var ok bool
-			if b, ok = e.value(b, f.node, fp, faddr, f.quoted); !ok {
+			if b, ok = e.value(b, n.fields[i].node, fp, faddr, n.fields[i].quoted); !ok {
 				return b, false
 			}
 		}
