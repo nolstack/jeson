@@ -731,30 +731,48 @@ func keyPrefix(rest string) uint64 {
 // Map keys are distinct, so the order is strict. Nearly every comparison is
 // settled by the two prefixes, which is why this is written out rather than
 // left to a generic sort calling back for each one.
+//
+// The sort itself looks at prefixes only and takes no callback, which keeps
+// tie on the caller's stack. Entries left with equal prefixes, which is rare,
+// are then put in order among themselves.
 func sortOrder(o []sortKey, tie func(x, y int32) int) {
-	before := func(x, y sortKey) bool {
-		return x.prefix < y.prefix || (x.prefix == y.prefix && tie(x.idx, y.idx) < 0)
+	sortPrefixes(o)
+	for i := 1; i < len(o); i++ {
+		if o[i].prefix != o[i-1].prefix {
+			continue
+		}
+		x := o[i]
+		j := i
+		for j > 0 && o[j-1].prefix == x.prefix && tie(o[j-1].idx, x.idx) > 0 {
+			o[j] = o[j-1]
+			j--
+		}
+		o[j] = x
 	}
-	// Quicksort with a median-of-three pivot down to short runs, sorting the
-	// smaller side by recursion and looping on the larger.
+}
+
+// sortPrefixes sorts by prefix alone: quicksort with a median-of-three pivot
+// down to short runs, recursing into the smaller side and looping on the
+// larger, then insertion sort.
+func sortPrefixes(o []sortKey) {
 	for len(o) > 12 {
 		mid, last := len(o)/2, len(o)-1
-		if before(o[mid], o[0]) {
+		if o[mid].prefix < o[0].prefix {
 			o[mid], o[0] = o[0], o[mid]
 		}
-		if before(o[last], o[0]) {
+		if o[last].prefix < o[0].prefix {
 			o[last], o[0] = o[0], o[last]
 		}
-		if before(o[last], o[mid]) {
+		if o[last].prefix < o[mid].prefix {
 			o[last], o[mid] = o[mid], o[last]
 		}
-		pivot := o[mid]
+		pivot := o[mid].prefix
 		i, j := 0, last
 		for i <= j {
-			for before(o[i], pivot) {
+			for o[i].prefix < pivot {
 				i++
 			}
-			for before(pivot, o[j]) {
+			for pivot < o[j].prefix {
 				j--
 			}
 			if i <= j {
@@ -764,17 +782,17 @@ func sortOrder(o []sortKey, tie func(x, y int32) int) {
 			}
 		}
 		if j+1 < len(o)-i {
-			sortOrder(o[:j+1], tie)
+			sortPrefixes(o[:j+1])
 			o = o[i:]
 		} else {
-			sortOrder(o[i:], tie)
+			sortPrefixes(o[i:])
 			o = o[:j+1]
 		}
 	}
 	for i := 1; i < len(o); i++ {
 		x := o[i]
 		j := i
-		for j > 0 && (o[j-1].prefix > x.prefix || o[j-1].prefix == x.prefix && tie(o[j-1].idx, x.idx) > 0) {
+		for j > 0 && o[j-1].prefix > x.prefix {
 			o[j] = o[j-1]
 			j--
 		}
@@ -871,12 +889,17 @@ func mapWords[W any](e *encoder, b []byte, n *enode, p unsafe.Pointer) ([]byte, 
 
 	open := len(b)
 	ok := true
+	plainInt := n.elem.kind == eInt && !n.elem.methods
 	for j := range vals {
 		// Nested maps may reallocate the scratch slices; index them afresh.
 		idx := int(s.order[first+j].idx)
 		b = append(b, ',', '"')
 		b = appendStringTail(b, s.keys[start+idx], e.html)
 		b = append(b, ':')
+		if plainInt {
+			b = appendInt(b, readInt(unsafe.Pointer(&vals[idx]), n.elem.size))
+			continue
+		}
 		if b, ok = e.value(b, n.elem, unsafe.Pointer(&vals[idx]), false, false); !ok {
 			break
 		}
