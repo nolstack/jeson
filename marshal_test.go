@@ -503,9 +503,18 @@ func TestWordMaps(t *testing.T) {
 			w8[k] = eight{A: k, C: &two{nil, i}, E: map[string]int{k: i}, F: i}
 			nested[k] = map[string]int{"b": i, "a": -i}
 		}
-		return []any{w1, w2, w3, w5, w8, nested, &w8}
+		// Scalar elements, which small maps write without pooled space.
+		ints, uints, floats := map[string]int{}, map[myStr]uint64{}, map[string]float64{}
+		names, flags := map[myStr]string{}, map[string]bool{}
+		for i := range n {
+			k := fmt.Sprintf("k<%d>&\"%03d", i%3, (i*7919)%1000)
+			ints[k], uints[myStr(k)], floats[k] = i-n/2, uint64(i)<<40, float64(i)/8
+			names[myStr(k)], flags[k] = "v<"+k+">", i%2 == 0
+		}
+		return []any{w1, w2, w3, w5, w8, nested, &w8, ints, uints, floats, names, flags,
+			map[string]float64{"nan": math.NaN()}, map[string]map[string]int{"outer": ints}}
 	}
-	for _, n := range []int{0, 1, 2, 9, 60, 400} {
+	for _, n := range []int{0, 1, 2, 9, 16, 17, 60, 400} {
 		for _, v := range fill(n) {
 			checkMarshal(t, v)
 			runtime.GC()

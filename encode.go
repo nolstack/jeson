@@ -97,6 +97,7 @@ type scratch struct {
 	keys  []string  // alternating key, value of map[string]string
 	pairs []anyPair // entries of map[string]any
 	order []sortKey
+	words []uintptr // elements of a map read as machine words, see mapWords
 }
 
 var scratches = sync.Pool{New: func() any { return new(scratch) }}
@@ -118,7 +119,7 @@ func (e *encoder) release(ok bool) {
 	if !ok {
 		clear(s.keys[:cap(s.keys)])
 		clear(s.pairs[:cap(s.pairs)])
-		s.keys, s.pairs, s.order = s.keys[:0], s.pairs[:0], s.order[:0]
+		s.keys, s.pairs, s.order, s.words = s.keys[:0], s.pairs[:0], s.order[:0], s.words[:0]
 	}
 	scratches.Put(s)
 	e.scratch = nil
@@ -1016,14 +1017,17 @@ func mapWords[W any](e *encoder, b []byte, n *enode, m map[string]W) ([]byte, bo
 	if e.depth++; e.depth > maxEncodeDepth {
 		return b, false
 	}
-	held, _ := n.maps.Get().(*[]W)
-	if held == nil {
-		held = new([]W)
+	if len(m) <= smallMap && !n.elem.methods {
+		switch n.elem.kind {
+		case eInt, eUint, eString, eBool, eFloat64:
+			return mapWordsSmall(e, b, n, m)
+		}
 	}
-	vals := (*held)[:0]
-
+	// The elements go into the sorting space as the words they are made of.
+	var zero W
+	width := int(unsafe.Sizeof(zero) / unsafe.Sizeof(uintptr(0)))
 	s := e.space()
-	start, first := len(s.keys), len(s.order)
+	start, first, base := len(s.keys), len(s.order), len(s.words)
 	shared := -1
 	for k, v := range m {
 		if shared < 0 {
@@ -1032,7 +1036,7 @@ func mapWords[W any](e *encoder, b []byte, n *enode, m map[string]W) ([]byte, bo
 			shared = commonPrefix(s.keys[start], k, shared)
 		}
 		s.keys = append(s.keys, k)
-		vals = append(vals, v)
+		s.words = append(s.words, unsafe.Slice((*uintptr)(unsafe.Pointer(&v)), width)...)
 	}
 	names := s.keys[start:]
 	for i, name := range names {
@@ -1044,26 +1048,92 @@ func mapWords[W any](e *encoder, b []byte, n *enode, m map[string]W) ([]byte, bo
 	e.level++
 	ok := true
 	plainInt := n.elem.kind == eInt && !n.elem.methods
-	for j := range vals {
+	for j := range names {
 		// Nested maps may reallocate the scratch slices; index them afresh.
 		idx := int(s.order[first+j].idx)
+		p := unsafe.Pointer(&s.words[base+idx*width])
 		b = append(e.comma(b), '"')
 		b = appendStringTail(b, s.keys[start+idx], e.html)
 		b = e.colon(b)
 		if plainInt {
-			b = appendInt(b, readInt(unsafe.Pointer(&vals[idx]), n.elem.size))
+			b = appendInt(b, readInt(p, n.elem.size))
 			continue
 		}
-		if b, ok = e.value(b, n.elem, unsafe.Pointer(&vals[idx]), false, false); !ok {
+		if b, ok = e.value(b, n.elem, p, false, false); !ok {
 			break
 		}
 	}
 	clear(s.keys[start:])
-	s.keys, s.order = s.keys[:start], s.order[:first]
-	clear(vals)
-	*held = vals[:0]
-	n.maps.Put(held)
+	s.keys, s.order, s.words = s.keys[:start], s.order[:first], s.words[:base]
 	if !ok {
+		return b, false
+	}
+	b[open] = '{'
+	e.depth--
+	e.level--
+	return e.closer(b, '}'), true
+}
+
+// smallMap is the number of entries up to which a map is sorted in arrays on
+// the stack rather than in pooled working space.
+const smallMap = 16
+
+// mapWordsSmall is mapWords for a map of at most smallMap entries whose
+// elements are plain integers, strings, booleans or float64s, past the checks
+// for nil, empty and depth.
+func mapWordsSmall[W any](e *encoder, b []byte, n *enode, m map[string]W) ([]byte, bool) {
+	var (
+		keys  [smallMap]string
+		vals  [smallMap]W
+		order [smallMap]sortKey
+	)
+	count, shared := 0, -1
+	for k, v := range m {
+		if count == smallMap {
+			// Only a map written to while it is encoded gets here.
+			return b, false
+		}
+		if shared < 0 {
+			shared = len(k)
+		} else {
+			shared = commonPrefix(keys[0], k, shared)
+		}
+		keys[count], vals[count] = k, v
+		count++
+	}
+	for i := range count {
+		order[i] = sortKey{keyPrefix(keys[i][shared:]), int32(i)}
+	}
+	sortOrder(order[:count], func(x, y int32) int { return strings.Compare(keys[x], keys[y]) })
+
+	// The elements are written here rather than by e.value, which would
+	// force vals off the stack.
+	open := len(b)
+	e.level++
+	kind, size := n.elem.kind, n.elem.size
+	for j := range count {
+		idx := order[j].idx
+		b = append(e.comma(b), '"')
+		b = appendStringTail(b, keys[idx], e.html)
+		b = e.colon(b)
+		p := unsafe.Pointer(&vals[idx])
+		switch kind {
+		case eInt:
+			b = appendInt(b, readInt(p, size))
+		case eUint:
+			b = appendUint(b, readUint(p, size))
+		case eString:
+			b = appendString(b, *(*string)(p), e.html)
+		case eBool:
+			b = appendBool(b, *(*bool)(p))
+		default:
+			var ok bool
+			if b, ok = appendFloat(b, *(*float64)(p), 64); !ok {
+				return b, false
+			}
+		}
+	}
+	if count == 0 {
 		return b, false
 	}
 	b[open] = '{'
