@@ -159,10 +159,18 @@ func escapeMask(w uint64, html, seps bool) uint64 {
 // gap skips whitespace between tokens. When the scan is also copying its
 // input, what came before the whitespace is flushed first, which is how the
 // whitespace gets left out.
+//
+// It is split in two so that the common half is inlined into the scan.
 func (d *decoder) gap(i int) int {
-	if !d.copying {
-		return d.ws(i)
+	if d.copying {
+		return d.flushGap(i)
 	}
+	for s := d.s; i < len(s) && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r'); i++ {
+	}
+	return i
+}
+
+func (d *decoder) flushGap(i int) int {
 	d.out = append(d.out, d.s[d.from:i]...)
 	i = d.ws(i)
 	d.from = i
@@ -243,11 +251,12 @@ const (
 func (d *decoder) scanNested(i int, at scanState) (int, scanState, error) {
 	s := d.s
 	var (
-		kinds = at.kinds
-		depth = at.depth
-		c     byte
-		st    int // where the token being read starts
-		err   error
+		kinds   = at.kinds
+		copying = d.copying
+		depth   = at.depth
+		c       byte
+		st      int // where the token being read starts
+		err     error
 	)
 	switch at.phase {
 	case scanAfter:
@@ -320,7 +329,11 @@ value:
 			break
 		}
 		if i++; i < len(s) && s[i] <= ' ' {
-			i = d.gap(i)
+			if copying {
+				i = d.flushGap(i)
+			} else {
+				i = d.ws(i)
+			}
 		}
 		if i >= len(s) {
 			err = errShort
@@ -345,7 +358,11 @@ value:
 			break
 		}
 		if i++; i < len(s) && s[i] <= ' ' {
-			i = d.gap(i)
+			if copying {
+				i = d.flushGap(i)
+			} else {
+				i = d.ws(i)
+			}
 		}
 		if i >= len(s) {
 			err = errShort
@@ -393,7 +410,11 @@ after:
 		return i, scanState{}, nil
 	}
 	if i < len(s) && s[i] <= ' ' {
-		i = d.gap(i)
+		if copying {
+			i = d.flushGap(i)
+		} else {
+			i = d.ws(i)
+		}
 	}
 	if i >= len(s) {
 		return i, scanState{kinds, depth, scanAfter}, errShort
@@ -403,7 +424,11 @@ after:
 		switch c {
 		case ',':
 			if i++; i < len(s) && s[i] <= ' ' {
-				i = d.gap(i)
+				if copying {
+					i = d.flushGap(i)
+				} else {
+					i = d.ws(i)
+				}
 			}
 			goto key
 		case '}':
@@ -416,7 +441,11 @@ after:
 	switch c {
 	case ',':
 		if i++; i < len(s) && s[i] <= ' ' {
-			i = d.gap(i)
+			if copying {
+				i = d.flushGap(i)
+			} else {
+				i = d.ws(i)
+			}
 		}
 		if i >= len(s) {
 			return i, scanState{kinds, depth, scanValue}, errShort
@@ -470,7 +499,11 @@ key:
 	}
 colon:
 	if i < len(s) && s[i] <= ' ' {
-		i = d.gap(i)
+		if copying {
+			i = d.flushGap(i)
+		} else {
+			i = d.ws(i)
+		}
 	}
 	if i >= len(s) {
 		return i, scanState{kinds, depth, scanColon}, errShort
@@ -479,7 +512,11 @@ colon:
 		return i, scanState{}, errBail
 	}
 	if i++; i < len(s) && s[i] <= ' ' {
-		i = d.gap(i)
+		if copying {
+			i = d.flushGap(i)
+		} else {
+			i = d.ws(i)
+		}
 	}
 	if i >= len(s) {
 		return i, scanState{kinds, depth, scanValue}, errShort
