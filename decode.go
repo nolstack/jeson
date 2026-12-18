@@ -562,6 +562,12 @@ func (d *decoder) unescape(start, j int) (string, int, error) {
 	if d.scratch == nil {
 		d.scratch = make([]byte, 0, 256)
 	}
+	// The scratch buffer never grows: a string that does not fit it is a
+	// long one, better measured and written once.
+	first := j
+	if j-start > cap(d.scratch)-8 {
+		return d.unescapeExact(start, first)
+	}
 	buf := append(d.scratch[:0], s[start:j]...)
 	for {
 		if j >= len(s) {
@@ -576,9 +582,15 @@ func (d *decoder) unescape(start, j int) (string, int, error) {
 		}
 		if c != '\\' {
 			k, _ := d.strEnd(j)
+			if k-j > cap(buf)-len(buf)-8 {
+				return d.unescapeExact(start, first)
+			}
 			buf = append(buf, s[j:k]...)
 			j = k
 			continue
+		}
+		if cap(buf)-len(buf) < 8 {
+			return d.unescapeExact(start, first)
 		}
 		if j++; j >= len(s) {
 			return "", j, errShort

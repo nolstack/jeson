@@ -492,7 +492,11 @@ colon:
 func (d *decoder) skipString(i int) (int, error) {
 	s := d.s
 	for {
-		i, _ = d.strEnd(i)
+		// Escapes often come several in a row; only a plain byte after one
+		// is worth a scan for the next.
+		if i >= len(s) || s[i] != '\\' {
+			i, _ = d.strEnd(i)
+		}
 		if i >= len(s) {
 			return i, errShort
 		}
