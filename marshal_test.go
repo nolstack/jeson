@@ -271,6 +271,68 @@ func TestMarshalDecoded(t *testing.T) {
 
 // TestFloatDecimals compares float output for values built from short
 // decimals, and for the floats right next to them, which are not short.
+// checkShortest compares the float formatter with strconv for one value in
+// its range and reports whether it took the value on.
+func checkShortest(t testing.TB, f float64) bool {
+	t.Helper()
+	abs := math.Abs(f)
+	if !(abs >= 1e-3 && abs < 1e15) || abs == math.Trunc(abs) {
+		return false
+	}
+	got, ok := jeson.AppendShortest(nil, f < 0, abs)
+	if !ok {
+		return false
+	}
+	if want := strconv.FormatFloat(f, 'f', -1, 64); string(got) != want {
+		t.Fatalf("%b: got %s, want %s", f, got, want)
+	}
+	return true
+}
+
+// TestFloatShortest runs the float formatter against strconv on random
+// floats of every size in its range, on decimals of every length and their
+// neighbours, and around the powers of two and ten.
+func TestFloatShortest(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 8))
+	total, taken := 0, 0
+	check := func(f float64) {
+		for _, g := range [...]float64{f, -f, math.Nextafter(f, 0), math.Nextafter(f, math.Inf(1))} {
+			total++
+			if checkShortest(t, g) {
+				taken++
+			}
+		}
+	}
+	rounds := 1_500_000
+	if testing.Short() {
+		rounds = 100_000
+	}
+	for range rounds {
+		// Any mantissa, at any exponent the formatter covers.
+		check(math.Float64frombits(uint64(1023-10+rng.IntN(60))<<52 | rng.Uint64()>>12))
+		// A decimal of one to seventeen digits, scaled into range.
+		digits := rng.IntN(17) + 1
+		check(float64(rng.Uint64N(uint64(math.Pow10(digits)))+1) / math.Pow10(rng.IntN(20)))
+		// Few mantissa bits set: ratios of small numbers, halves and tenths.
+		check(float64(rng.IntN(1<<20)+1) / float64(rng.IntN(1<<12)+1))
+	}
+	for e := -10; e <= 50; e++ {
+		p := math.Ldexp(1, e)
+		for range 3 {
+			check(p)
+			p = math.Nextafter(p, math.Inf(1))
+		}
+	}
+	for e := -3; e <= 15; e++ {
+		for _, d := range []float64{1, 1.5, 2.5, 4.5, 5, 9.5, 9.999999999999999} {
+			check(d * math.Pow10(e))
+		}
+	}
+	if taken < total/2 {
+		t.Errorf("the formatter took only %d of %d values", taken, total)
+	}
+}
+
 func TestFloatDecimals(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	batch := make([]float64, 0, 4096)

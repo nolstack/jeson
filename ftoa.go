@@ -1,0 +1,135 @@
+package jeson
+
+import (
+	"math"
+	"math/bits"
+)
+
+// appendShortest appends abs, a float64 that is not a whole number and lies
+// between 1e-3 and 1e15, as the shortest decimal that reads back as the same
+// float64, which is what strconv prints. It reports false for the few values
+// it leaves to strconv.
+//
+// abs is m/2^s exactly, with m its 53-bit mantissa. Scaled by 10^k so that it
+// has seventeen digits before the point, it is the 128-bit integer N = m*10^k
+// over 2^s, and every question below is answered on those integers without
+// rounding anywhere:
+//
+//   - The seventeen-digit value is N>>s, the bits shifted out saying which
+//     way it rounds. Seventeen digits always read back as the same float.
+//   - A decimal c/10^k reads back as abs exactly when it lies less than half
+//     the gap between neighbouring floats away, that is when c*2^s differs
+//     from N by less than 10^k/2.
+//
+// The shortest decimal is found from the long end. If any decimal of fifteen
+// digits or fewer reads back as abs, the nearest fifteen-digit one does and is
+// that decimal followed by zeros, since floats are spaced closer than
+// fifteen-digit decimals are. Otherwise the nearest sixteen-digit one is
+// tried, and otherwise it takes seventeen.
+//
+// Left to strconv: a mantissa of all zeros, where the float below is closer
+// than the one above and "nearest" no longer decides; and any exact tie, in
+// rounding or at the edge of the range that reads back.
+func appendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
+	b := math.Float64bits(abs)
+	frac := b & (1<<52 - 1)
+	exp := int(b >> 52)
+	if frac == 0 {
+		return dst, false
+	}
+	m := frac | 1<<52
+	s := 1075 - exp
+	if s < 1 || s > 63 {
+		return dst, false
+	}
+
+	// 1233/4096 approximates log10(2). The estimate of the decimal exponent
+	// it gives is right or one too low, which makes k right or one too high.
+	k := min(16-((exp-1023)*1233)>>12, len(pow10u)-1)
+	var hi, lo, n17 uint64
+	for {
+		if k < 1 {
+			return dst, false
+		}
+		hi, lo = bits.Mul64(m, pow10u[k])
+		if hi>>s == 0 {
+			if n17 = hi<<(64-s) | lo>>s; n17 < 1e17 {
+				break
+			}
+		}
+		k--
+	}
+	if n17 < 1e16 {
+		return dst, false
+	}
+	rest := lo & (1<<s - 1) // what was shifted out, in units of 1/2^s
+	reach := pow10u[k] / 2
+
+	// Fifteen digits, rounded to nearest from the exact value.
+	q, r := n17/100, n17%100
+	switch {
+	case r > 50 || r == 50 && rest != 0:
+		q++
+	case r == 50:
+		return dst, false
+	}
+	switch readsBack(q*100, hi, lo, s, reach) {
+	case 1:
+		scale := k - 2
+		for q%10 == 0 {
+			q /= 10
+			scale--
+		}
+		if scale < 1 {
+			return dst, false
+		}
+		return appendScaled(dst, neg, q, scale), true
+	case -1:
+		return dst, false
+	}
+
+	// Sixteen.
+	q, r = n17/10, n17%10
+	switch {
+	case r > 5 || r == 5 && rest != 0:
+		q++
+	case r == 5:
+		return dst, false
+	}
+	switch readsBack(q*10, hi, lo, s, reach) {
+	case 1:
+		return appendScaled(dst, neg, q, k-1), true
+	case -1:
+		return dst, false
+	}
+
+	// Seventeen.
+	switch half := uint64(1) << (s - 1); {
+	case rest > half:
+		n17++
+	case rest == half:
+		return dst, false
+	}
+	return appendScaled(dst, neg, n17, k), true
+}
+
+// readsBack compares c*2^s with the 128-bit number hi:lo. It returns 1 if they
+// differ by less than reach, -1 if by exactly reach, and 0 otherwise.
+func readsBack(c, hi, lo uint64, s int, reach uint64) int {
+	ch, cl := c>>(64-s), c<<s
+	var dh, dl, borrow uint64
+	if ch > hi || ch == hi && cl >= lo {
+		dl, borrow = bits.Sub64(cl, lo, 0)
+		dh, _ = bits.Sub64(ch, hi, borrow)
+	} else {
+		dl, borrow = bits.Sub64(lo, cl, 0)
+		dh, _ = bits.Sub64(hi, ch, borrow)
+	}
+	switch {
+	case dh != 0 || dl > reach:
+		return 0
+	case dl == reach:
+		return -1
+	}
+	return 1
+}

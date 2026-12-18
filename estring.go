@@ -83,6 +83,46 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 	}
 	off := len(dst)
 	out := dst[off : off+n+1]
+	if n >= 8 {
+		// Eight to sixteen bytes are two words, overlapping unless there
+		// are sixteen: one test, two stores. Anything longer is tested
+		// whole first, the marks of every word gathered into one, and then
+		// copied in a single piece.
+		var m uint64
+		if n <= 16 {
+			w0, w1 := load64(s, 0), load64(s, n-8)
+			if html {
+				m = dirtyHTML(w0) | dirtyHTML(w1)
+			} else {
+				m = dirtyPlain(w0) | dirtyPlain(w1)
+			}
+			if m == 0 {
+				binary.LittleEndian.PutUint64(out, w0)
+				binary.LittleEndian.PutUint64(out[n-8:], w1)
+				out[n] = '"'
+				return dst[:off+n+1]
+			}
+			return appendEscaped(dst[:off], s, 0, html)
+		}
+		i := 0
+		if html {
+			for ; i+8 <= n; i += 8 {
+				m |= dirtyHTML(load64(s, i))
+			}
+			m |= dirtyHTML(load64(s, n-8))
+		} else {
+			for ; i+8 <= n; i += 8 {
+				m |= dirtyPlain(load64(s, i))
+			}
+			m |= dirtyPlain(load64(s, n-8))
+		}
+		if m == 0 {
+			copy(out, s)
+			out[n] = '"'
+			return dst[:off+n+1]
+		}
+		return appendEscaped(dst[:off], s, 0, html)
+	}
 	i := 0
 	for ; i+8 <= n; i += 8 {
 		w := load64(s, i)
@@ -411,6 +451,14 @@ func appendRawString(dst []byte, lit string, html, separators bool) []byte {
 // With at most fifteen digits no other n can pass, and trying k in increasing
 // order makes the result the shortest one, which is what strconv prints.
 func appendShortDecimal(dst []byte, f, abs float64) ([]byte, bool) {
+	// A number with at most six fractional digits is, times a million,
+	// within the same error of a whole number. One test on that sends the
+	// floats with long fractions on their way without trying each k.
+	if v := abs * 1e6; v < 1e15 {
+		if n := math.Round(v); math.Abs(v-n) > n*3e-16 {
+			return dst, false
+		}
+	}
 	for k := 1; k <= 6; k++ {
 		scale := pow10[k]
 		v := abs * scale
@@ -495,6 +543,11 @@ func appendFloat(dst []byte, f float64, bitSize int) ([]byte, bool) {
 		if bitSize == 64 {
 			if out, ok := appendShortDecimal(dst, f, abs); ok {
 				return out, true
+			}
+			if abs >= 1e-3 && abs < 1e15 {
+				if out, ok := appendShortest(dst, f < 0, abs); ok {
+					return out, true
+				}
 			}
 		} else if out, ok := appendShortDecimal32(dst, f, abs); ok {
 			return out, true
