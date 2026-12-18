@@ -24,9 +24,10 @@ type (
 type Decoder struct {
 	r       io.Reader
 	buf     []byte
-	scanp   int   // start of unread data in buf
-	scanned int64 // bytes consumed before buf[0]
-	rerr    error // what the reader returned last, io.EOF included
+	scanp   int      // start of unread data in buf
+	scanned int64    // bytes consumed before buf[0]
+	rerr    error    // what the reader returned last, io.EOF included
+	tail    [16]byte // holds the unread bytes once the buffer is given up
 
 	frame   frame // the value now arriving, when it spans reads
 	crowded bool  // the first read filled the buffer
@@ -127,7 +128,14 @@ func (dec *Decoder) Decode(v any) error {
 				// The exception is a type whose values held a long member
 				// to skip: one early attempt finds where it starts.
 				if usual := int(dec.hint.Load()); len(dec.buf)-start < usual && dec.rerr == nil {
-					f.tried = skims.Load() == skimNo
+					if known := skims.Load(); known >= skimNo {
+						// Not for this type; ask again after a while.
+						f.tried = true
+						if known--; known < skimNo {
+							known = 0
+						}
+						skims.Store(known)
+					}
 					f.usual = usual + usual/8 + 64
 				}
 			}
@@ -207,8 +215,8 @@ func (dec *Decoder) Decode(v any) error {
 				// An attempt on only a few bytes says nothing either way.
 				if known := skims.Load(); begun && known != skimYes {
 					skims.Store(skimYes)
-				} else if !begun && known != skimNo && shortAt == 0 && len(dec.buf)-start >= 256 {
-					skims.Store(skimNo)
+				} else if !begun && len(dec.buf)-start >= 256 {
+					skims.Store(skimNo + skimPause)
 				}
 				if begun {
 					continue
@@ -222,6 +230,11 @@ func (dec *Decoder) Decode(v any) error {
 					dec.hint.Store(size)
 				} else if size < last {
 					dec.hint.Store(last - (last-size+7)/8)
+				}
+				// The early attempt is worth repeating only if the member
+				// it found made up most of the value.
+				if f.skimAt != 0 && 2*(f.skimEnd-f.skimAt) < end-start {
+					skims.Store(skimNo + skimPause)
 				}
 				dec.drained()
 				return nil
@@ -262,7 +275,9 @@ var streamSkims [256]atomic.Uint32
 
 const (
 	skimYes = 1
-	skimNo  = 2
+	skimNo  = 2 // and above: counts down the values left until the next try
+
+	skimPause = 255
 )
 
 // frame follows one object or array that arrives over several reads.
@@ -493,10 +508,10 @@ func (dec *Decoder) refill() {
 		want, exact = r.Len(), true
 	}
 	// expected is how long values of this type have been, with some slack.
-	expected := 0
+	expected, usual := 0, 0
 	if dec.hint != nil {
-		if h := int(dec.hint.Load()); h > 0 {
-			expected = h + h/8 + 64
+		if usual = int(dec.hint.Load()); usual > 0 {
+			expected = usual + usual/8 + 64
 		}
 	}
 	if exact {
@@ -504,7 +519,7 @@ func (dec *Decoder) refill() {
 		// make a one-byte read to see its end of input.
 		want = max(want, 1)
 		dec.reserve(len(dec.buf) + want)
-	} else if cap(dec.buf) == 0 {
+	} else if cap(dec.buf) <= len(dec.tail) {
 		// The first buffer is sized from what values of this type took
 		// before, so that a typical body arrives in one read and a small
 		// one does not pay for a large buffer.
@@ -517,11 +532,11 @@ func (dec *Decoder) refill() {
 		dec.reserve(2*cap(dec.buf) + 4*minRead)
 	}
 	room := cap(dec.buf) - len(dec.buf)
-	if !exact && expected >= 4*minRead && len(dec.buf) < expected {
+	if lacks := usual + 64 - len(dec.buf); !exact && usual >= 4*minRead && lacks > 0 {
 		// Ask a long value's reader for what the value still lacks rather
 		// than for all the room there is: a reader that prepares as much
 		// as it is asked for then does not prepare too much.
-		room = min(room, max(expected-len(dec.buf), minRead))
+		room = min(room, max(lacks, minRead))
 	}
 	n, err := dec.r.Read(dec.buf[len(dec.buf) : len(dec.buf)+room])
 	// A first read that fills the buffer suggests the first value is longer
@@ -558,21 +573,26 @@ func (dec *Decoder) reserve(size int) {
 // recycle gives the buffer up for reuse. Nothing decoded points into it:
 // strings and byte slices are copied out as they are decoded.
 func (dec *Decoder) recycle() {
-	if c := cap(dec.buf); c != 0 && c <= maxPooled {
+	if c := cap(dec.buf); c > len(dec.tail) && c <= maxPooled {
 		held := dec.buf[:0]
 		inputs.Put(&held)
 	}
 	dec.buf = nil
 }
 
-// drained is called when a value has been decoded: a buffer with nothing left
-// to read in it is given up.
+// drained is called when a value has been decoded: a buffer with next to
+// nothing left to read in it is given up. The few bytes that may remain,
+// usually the newline after the value, move into the Decoder itself.
 func (dec *Decoder) drained() {
-	if dec.scanp == len(dec.buf) && dec.scanp != 0 {
-		dec.scanned += int64(dec.scanp)
-		dec.scanp = 0
-		dec.recycle()
+	rest := len(dec.buf) - dec.scanp
+	if dec.scanp == 0 || rest > len(dec.tail) || cap(dec.buf) <= len(dec.tail) {
+		return
 	}
+	copy(dec.tail[:], dec.buf[dec.scanp:])
+	dec.scanned += int64(dec.scanp)
+	dec.scanp = 0
+	dec.recycle()
+	dec.buf = dec.tail[:rest]
 }
 
 // Buffered returns a reader of the data remaining in the Decoder's buffer. The
