@@ -211,6 +211,12 @@ func (e *encoder) value(b []byte, n *enode, p unsafe.Pointer, addr, quoted bool)
 		b = append(b, '"')
 		b = base64.StdEncoding.AppendEncode(b, src)
 		return append(b, '"'), true
+	case eRaw:
+		raw := *(*[]byte)(p)
+		if raw == nil {
+			return append(b, "null"...), true
+		}
+		return appendCompact(b, raw, e.html, e.html || alwaysEscapeSeparators)
 	case eUnsupported:
 		return b, false
 	}
@@ -767,9 +773,14 @@ func (e *encoder) mapStrStr(b []byte, m map[string]string) []byte {
 	return append(b, '}')
 }
 
-type mapPair struct {
-	key string
-	val reflect.Value
+// mapScratch holds a map's entries copied out into two typed arrays, so that
+// they can be sorted and their values read through pointers. It is reused
+// through the node's pool, which keeps a map of any type free of per-entry
+// allocation.
+type mapScratch struct {
+	keys, vals reflect.Value // slices of the key and element types
+	names      []string      // each key as it appears in the output
+	digits     []byte        // backing for the names of integer keys
 }
 
 // mapReflect encodes any other map type with its keys sorted as strings.
@@ -778,57 +789,113 @@ func (e *encoder) mapReflect(b []byte, n *enode, p unsafe.Pointer) ([]byte, bool
 	if mv.IsNil() {
 		return append(b, "null"...), true
 	}
+	count := mv.Len()
+	if count == 0 {
+		return append(b, '{', '}'), true
+	}
 	if e.depth++; e.depth > maxEncodeDepth {
 		return b, false
 	}
-	pairs := make([]mapPair, 0, mv.Len())
-	for it := mv.MapRange(); it.Next(); {
-		k := it.Key()
-		var ks string
-		switch n.keyKind {
-		case keyString:
-			ks = k.String()
-		case keyText:
+
+	ms, _ := n.maps.Get().(*mapScratch)
+	if ms == nil {
+		ms = new(mapScratch)
+	}
+	if !ms.keys.IsValid() || ms.keys.Len() < count {
+		size := max(count, 8)
+		ms.keys = reflect.MakeSlice(n.keySlice, size, size)
+		ms.vals = reflect.MakeSlice(n.valSlice, size, size)
+	}
+	b, ok := e.mapEntries(b, n, mv, ms, count)
+
+	// Drop what the arrays refer to before they are reused.
+	ms.keys.Clear()
+	ms.vals.Clear()
+	clear(ms.names)
+	ms.names = ms.names[:0]
+	n.maps.Put(ms)
+	e.depth--
+	return b, ok
+}
+
+func (e *encoder) mapEntries(b []byte, n *enode, mv reflect.Value, ms *mapScratch, count int) ([]byte, bool) {
+	var it reflect.MapIter
+	it.Reset(mv)
+	filled := 0
+	for filled < count && it.Next() {
+		ms.keys.Index(filled).SetIterKey(&it)
+		ms.vals.Index(filled).SetIterValue(&it)
+		filled++
+	}
+	if filled == 0 {
+		return append(b, '{', '}'), true
+	}
+	kbase, vbase := ms.keys.UnsafePointer(), ms.vals.UnsafePointer()
+
+	names := ms.names[:0]
+	switch n.keyKind {
+	case keyString:
+		for i := range filled {
+			names = append(names, *(*string)(unsafe.Add(kbase, uintptr(i)*n.keySize)))
+		}
+	case keyInt, keyUint:
+		// Room for every key up front: the names point into this buffer,
+		// so it must not move.
+		digits := slices.Grow(ms.digits[:0], filled*20)
+		for i := range filled {
+			at := len(digits)
+			ptr := unsafe.Add(kbase, uintptr(i)*n.keySize)
+			if n.keyKind == keyInt {
+				digits = strconv.AppendInt(digits, readInt(ptr, uint8(n.keySize)), 10)
+			} else {
+				digits = strconv.AppendUint(digits, readUint(ptr, uint8(n.keySize)), 10)
+			}
+			names = append(names, unsafe.String(&digits[at], len(digits)-at))
+		}
+		ms.digits = digits
+	case keyText:
+		for i := range filled {
+			k := ms.keys.Index(i)
+			name := ""
 			if k.Kind() != reflect.Pointer || !k.IsNil() {
 				text, err := k.Interface().(encoding.TextMarshaler).MarshalText()
 				if err != nil {
+					ms.names = names
 					return b, false
 				}
-				ks = string(text)
+				name = string(text)
 			}
-		case keyInt:
-			ks = strconv.FormatInt(k.Int(), 10)
-		case keyUint:
-			ks = strconv.FormatUint(k.Uint(), 10)
+			names = append(names, name)
 		}
-		pairs = append(pairs, mapPair{ks, it.Value()})
 	}
-	slices.SortFunc(pairs, func(x, y mapPair) int {
-		switch {
-		case x.key < y.key:
-			return -1
-		case x.key > y.key:
-			return 1
-		}
-		return 0
-	})
+	ms.names = names
 
-	// Map values are not addressable; each is copied into one reused slot.
-	slot := reflect.New(n.rtype.Elem())
-	b = append(b, '{')
-	for i, kv := range pairs {
-		if i > 0 {
-			b = append(b, ',')
-		}
-		b = appendString(b, kv.key, e.html)
+	s := e.space()
+	first := len(s.order)
+	shared := len(names[0])
+	for _, name := range names[1:] {
+		shared = commonPrefix(names[0], name, shared)
+	}
+	for i, name := range names {
+		s.order = append(s.order, sortKey{keyPrefix(name[shared:]), int32(i)})
+	}
+	sortOrder(s.order[first:], func(x, y int32) int { return strings.Compare(names[x], names[y]) })
+
+	open := len(b)
+	for j := range filled {
+		// Nested maps may reallocate the order scratch; index it afresh.
+		idx := int(s.order[first+j].idx)
+		b = append(b, ',', '"')
+		b = appendStringTail(b, names[idx], e.html)
 		b = append(b, ':')
-		slot.Elem().Set(kv.val)
 		var ok bool
-		if b, ok = e.value(b, n.elem, slot.UnsafePointer(), false, false); !ok {
+		if b, ok = e.value(b, n.elem, unsafe.Add(vbase, uintptr(idx)*n.elemSize), false, false); !ok {
+			s.order = s.order[:first]
 			return b, false
 		}
 	}
-	e.depth--
+	b[open] = '{'
+	s.order = s.order[:first]
 	return append(b, '}'), true
 }
 

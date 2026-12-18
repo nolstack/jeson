@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"jeson"
+	"github.com/nolstack/jeson"
 )
 
 func byteInputs() []string {

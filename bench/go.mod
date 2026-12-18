@@ -1,11 +1,11 @@
-module jeson/bench
+module github.com/nolstack/jeson/bench
 
 go 1.27
 
 require (
 	github.com/bytedance/sonic v1.16.0
 	github.com/goccy/go-json v0.12.0
-	jeson v0.0.0
+	github.com/nolstack/jeson v0.0.0
 )
 
 require (
@@ -18,4 +18,4 @@ require (
 	golang.org/x/sys v0.22.0 // indirect
 )
 
-replace jeson => ../
+replace github.com/nolstack/jeson => ../

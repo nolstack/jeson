@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"jeson"
+	"github.com/nolstack/jeson"
 )
 
 type streamDecoder interface {

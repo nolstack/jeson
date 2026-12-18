@@ -119,10 +119,8 @@ func (d *decoder) skip(i int) (int, error) {
 	switch c := s[i]; {
 	case c == '"':
 		return d.skipString(i + 1)
-	case c == '{':
-		return d.skipObject(i + 1)
-	case c == '[':
-		return d.skipArray(i + 1)
+	case c == '{' || c == '[':
+		return d.skipNested(i)
 	case c == 't':
 		return d.literal(i, "true")
 	case c == 'f':
@@ -133,6 +131,169 @@ func (d *decoder) skip(i int) (int, error) {
 		return d.skipNumber(i)
 	}
 	return i, errBail
+}
+
+// nestedInline is how many levels of nesting skipNested tracks itself, one bit
+// each; deeper containers go through the recursive skipObject and skipArray.
+const nestedInline = 64
+
+// skipNested validates the object or array starting at s[i] in one loop, with
+// a bit per open container instead of a call per value.
+func (d *decoder) skipNested(i int) (int, error) {
+	s := d.s
+	var (
+		kinds uint64 // open containers, innermost in bit 0, set for objects
+		depth int
+		c     = s[i]
+		err   error
+	)
+
+value:
+	switch {
+	case c == '"':
+		if j, _ := d.strEnd(i + 1); j < len(s) && s[j] == '"' {
+			i = j + 1
+		} else if i, err = d.skipString(i + 1); err != nil {
+			return i, err
+		}
+	case c == '{':
+		if depth == nestedInline {
+			d.depth += nestedInline
+			i, err = d.skipObject(i + 1)
+			d.depth -= nestedInline
+			if err != nil {
+				return i, err
+			}
+			break
+		}
+		kinds, depth = kinds<<1|1, depth+1
+		if i++; i < len(s) && s[i] <= ' ' {
+			i = d.ws(i)
+		}
+		if i >= len(s) {
+			return i, errShort
+		}
+		if s[i] != '}' {
+			goto key
+		}
+		kinds, depth = kinds>>1, depth-1
+		i++
+	case c == '[':
+		if depth == nestedInline {
+			d.depth += nestedInline
+			i, err = d.skipArray(i + 1)
+			d.depth -= nestedInline
+			if err != nil {
+				return i, err
+			}
+			break
+		}
+		kinds, depth = kinds<<1, depth+1
+		if i++; i < len(s) && s[i] <= ' ' {
+			i = d.ws(i)
+		}
+		if i >= len(s) {
+			return i, errShort
+		}
+		if s[i] != ']' {
+			c = s[i]
+			goto value
+		}
+		kinds, depth = kinds>>1, depth-1
+		i++
+	case c == '-' || c-'0' <= 9:
+		if i, err = d.skipNumber(i); err != nil {
+			return i, err
+		}
+	case c == 't':
+		if i, err = d.literal(i, "true"); err != nil {
+			return i, err
+		}
+	case c == 'f':
+		if i, err = d.literal(i, "false"); err != nil {
+			return i, err
+		}
+	case c == 'n':
+		if i, err = d.literal(i, "null"); err != nil {
+			return i, err
+		}
+	default:
+		return i, errBail
+	}
+
+after:
+	// A value has just ended at i.
+	if depth == 0 {
+		return i, nil
+	}
+	if i < len(s) && s[i] <= ' ' {
+		i = d.ws(i)
+	}
+	if i >= len(s) {
+		return i, errShort
+	}
+	c = s[i]
+	if kinds&1 != 0 {
+		switch c {
+		case ',':
+			if i++; i < len(s) && s[i] <= ' ' {
+				i = d.ws(i)
+			}
+			goto key
+		case '}':
+			kinds, depth = kinds>>1, depth-1
+			i++
+			goto after
+		}
+		return i, errBail
+	}
+	switch c {
+	case ',':
+		if i++; i < len(s) && s[i] <= ' ' {
+			i = d.ws(i)
+		}
+		if i >= len(s) {
+			return i, errShort
+		}
+		c = s[i]
+		goto value
+	case ']':
+		kinds, depth = kinds>>1, depth-1
+		i++
+		goto after
+	}
+	return i, errBail
+
+key:
+	// An object key is expected at i.
+	if i >= len(s) {
+		return i, errShort
+	}
+	if s[i] != '"' {
+		return i, errBail
+	}
+	if j, _ := d.strEnd(i + 1); j < len(s) && s[j] == '"' {
+		i = j + 1
+	} else if i, err = d.skipString(i + 1); err != nil {
+		return i, err
+	}
+	if i < len(s) && s[i] <= ' ' {
+		i = d.ws(i)
+	}
+	if i >= len(s) {
+		return i, errShort
+	}
+	if s[i] != ':' {
+		return i, errBail
+	}
+	if i++; i < len(s) && s[i] <= ' ' {
+		i = d.ws(i)
+	}
+	if i >= len(s) {
+		return i, errShort
+	}
+	c = s[i]
+	goto value
 }
 
 // skipString validates a string whose opening quote is at s[i-1].

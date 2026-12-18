@@ -8,7 +8,7 @@ import (
 
 	gojson "github.com/goccy/go-json"
 
-	"jeson"
+	"github.com/nolstack/jeson"
 )
 
 type valueDecoder interface{ Decode(any) error }

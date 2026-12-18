@@ -115,6 +115,19 @@ func (d *decoder) value(n *node, p unsafe.Pointer, i int) (int, error) {
 		return d.mapReflect(n, p, i)
 	case kAny:
 		return d.iface(p, i)
+	case kIface:
+		// An interface with methods can only be decoded through a non-nil
+		// pointer it already holds.
+		cur := ifaceToAny(n.rtype, p)
+		if !holdsPointer(cur) {
+			return i, errBail
+		}
+		target := (*eface)(unsafe.Pointer(&cur))
+		root := lookup(target.typ, cur)
+		if root == nil {
+			return i, errBail
+		}
+		return d.value(root, target.data, i)
 	case kNumber:
 		return d.jsonNumber(p, i)
 	case kRaw:
@@ -186,6 +199,9 @@ func (d *decoder) null(n *node, p unsafe.Pointer, i int) (int, error) {
 		}
 		*(*any)(p) = nil
 	case kIface:
+		if holdsPointer(ifaceToAny(n.rtype, p)) {
+			return i, errBail
+		}
 		*(*[2]unsafe.Pointer)(p) = [2]unsafe.Pointer{}
 	case kTextUnmarshaler:
 		// UnmarshalText is not called for null; the value is cleared the

@@ -28,6 +28,10 @@ func MarshalIndent(v any, prefix, indent string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Indented output is usually somewhat under twice the compact size.
+	if out, ok := appendIndent(make([]byte, 0, len(b)*2), b, prefix, indent); ok {
+		return out, nil
+	}
 	var out bytes.Buffer
 	if err := json.Indent(&out, b, prefix, indent); err != nil {
 		return nil, err
@@ -49,6 +53,8 @@ func Valid(data []byte) bool {
 // Compact appends to dst the JSON-encoded src with insignificant space
 // characters elided.
 func Compact(dst *bytes.Buffer, src []byte) error {
+	// The result is never longer than src; make room once.
+	dst.Grow(len(src))
 	out, ok := appendCompact(dst.AvailableBuffer(), src, false, false)
 	if !ok {
 		// encoding/json builds the error and leaves dst as it was.
@@ -60,7 +66,97 @@ func Compact(dst *bytes.Buffer, src []byte) error {
 
 // Indent appends to dst an indented form of the JSON-encoded src.
 func Indent(dst *bytes.Buffer, src []byte, prefix, indent string) error {
-	return json.Indent(dst, src, prefix, indent)
+	out, ok := appendIndent(dst.AvailableBuffer(), src, prefix, indent)
+	if !ok {
+		// encoding/json builds the error and leaves dst as it was.
+		return json.Indent(dst, src, prefix, indent)
+	}
+	dst.Write(out)
+	return nil
+}
+
+// appendIndent appends src, one valid JSON value, laid out with every element
+// on a line of its own: prefix, then one indent per nesting level. Space
+// before the value is dropped and space after it is kept, as encoding/json
+// does. It reports false if src is not valid JSON.
+func appendIndent(dst, src []byte, prefix, indent string) ([]byte, bool) {
+	s := unsafe.String(unsafe.SliceData(src), len(src))
+	d := decoder{s: s}
+	start := d.ws(0)
+	end, err := d.skip(start)
+	if err != nil || d.ws(end) != len(s) {
+		return dst, false
+	}
+	// Trailing space is copied as it is, except that Go versions disagree on
+	// a newline followed by more space on the same line. That rare tail is
+	// left to encoding/json.
+	for k := end; k+1 < len(s); k++ {
+		if s[k] == '\n' && s[k+1] != '\n' {
+			return dst, false
+		}
+	}
+	depth := 0
+	for i := start; i < end; {
+		// Copy up to the next byte that changes the layout.
+		j := i
+	run:
+		for j < end {
+			switch s[j] {
+			case ' ', '\t', '\n', '\r', '"', '{', '}', '[', ']', ',', ':':
+				break run
+			}
+			j++
+		}
+		dst = append(dst, s[i:j]...)
+		if j >= end {
+			break
+		}
+		switch c := s[j]; c {
+		case '"':
+			k := j + 1
+			for {
+				k = quoteOrBackslash(s, k)
+				if s[k] == '"' {
+					break
+				}
+				k += 2
+			}
+			dst = append(dst, s[j:k+1]...)
+			i = k + 1
+			continue
+		case '{', '[':
+			dst = append(dst, c)
+			// An empty object or array stays on one line. The closing
+			// bracket is two code points after the opening one.
+			if k := d.ws(j + 1); s[k] == c+2 {
+				dst = append(dst, c+2)
+				i = k + 1
+				continue
+			}
+			depth++
+			dst = appendNewline(dst, prefix, indent, depth)
+		case '}', ']':
+			depth--
+			dst = appendNewline(dst, prefix, indent, depth)
+			dst = append(dst, c)
+		case ',':
+			dst = append(dst, ',')
+			dst = appendNewline(dst, prefix, indent, depth)
+		case ':':
+			dst = append(dst, ':', ' ')
+		}
+		i = j + 1
+	}
+	return append(dst, s[end:]...), true
+}
+
+func appendNewline(dst []byte, prefix, indent string, depth int) []byte {
+	dst = append(dst, '\n')
+	dst = append(dst, prefix...)
+	for range depth {
+		dst = append(dst, indent...)
+	}
+	return dst
 }
 
 // HTMLEscape appends to dst the JSON-encoded src with <, >, &, U+2028 and

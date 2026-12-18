@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"jeson"
+	"github.com/nolstack/jeson"
 )
 
 func checkMarshal(t testing.TB, v any) {

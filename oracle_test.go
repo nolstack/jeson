@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"jeson"
+	"github.com/nolstack/jeson"
 )
 
 type edge struct {
@@ -274,7 +274,7 @@ func TestNoThirdPartyDependencies(t *testing.T) {
 	if err != nil {
 		t.Skipf("go list unavailable: %v", err)
 	}
-	if deps := strings.Fields(string(out)); len(deps) != 1 || deps[0] != "jeson" {
+	if deps := strings.Fields(string(out)); len(deps) != 1 || deps[0] != "github.com/nolstack/jeson" {
 		t.Errorf("non-standard packages in the build: %v", deps)
 	}
 }

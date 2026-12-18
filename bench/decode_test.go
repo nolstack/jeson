@@ -9,7 +9,7 @@ import (
 	"github.com/bytedance/sonic"
 	gojson "github.com/goccy/go-json"
 
-	"jeson"
+	"github.com/nolstack/jeson"
 )
 
 var decoders = []struct {

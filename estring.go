@@ -233,36 +233,76 @@ func appendCompact(dst, src []byte, html, separators bool) ([]byte, bool) {
 	if err != nil || d.ws(end) != len(src) {
 		return dst, false
 	}
-	inString := false
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		if !inString {
-			switch c {
-			case ' ', '\t', '\n', '\r':
-				continue
-			case '"':
-				inString = true
-			}
-			dst = append(dst, c)
+	// The input is known to be valid from here on. It is copied in runs: up
+	// to the next whitespace or string, and each string as a whole.
+	s := d.s
+	for i := 0; i < len(s); {
+		j := spaceOrQuote(s, i)
+		dst = append(dst, s[i:j]...)
+		if j >= len(s) {
+			break
+		}
+		if s[j] != '"' {
+			i = j + 1
 			continue
 		}
-		switch {
-		case c == '\\':
-			dst = append(dst, c, src[i+1])
-			i++
-		case c == '"':
-			inString = false
-			dst = append(dst, c)
-		case html && (c == '<' || c == '>' || c == '&'):
-			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
-		case separators && c == 0xE2 && i+2 < len(src) && src[i+1] == 0x80 && src[i+2]&^1 == 0xA8:
-			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[src[i+2]&0xF])
-			i += 2
-		default:
-			dst = append(dst, c)
+		end := j + 1
+		for {
+			end = quoteOrBackslash(s, end)
+			if s[end] == '"' {
+				break
+			}
+			end += 2
 		}
+		end++
+		if html || separators {
+			dst = appendRawString(dst, s[j:end], html, separators)
+		} else {
+			dst = append(dst, s[j:end]...)
+		}
+		i = end
 	}
 	return dst, true
+}
+
+// spaceOrQuote returns the index of the first byte at or after i that is a
+// quote or is no greater than a space, or len(s).
+func spaceOrQuote(s string, i int) int {
+	for i+8 <= len(s) {
+		w := load64(s, i)
+		q := w ^ (lsb * '"')
+		if m := ((q-lsb)&^q | (w-lsb*0x21)&^w) & msb; m != 0 {
+			return i + bits.TrailingZeros64(m)>>3
+		}
+		i += 8
+	}
+	for i < len(s) && s[i] > ' ' && s[i] != '"' {
+		i++
+	}
+	return i
+}
+
+// appendRawString appends a string literal that is already valid JSON,
+// escaping only what html and separators ask for.
+func appendRawString(dst []byte, lit string, html, separators bool) []byte {
+	start := 0
+	for i := 0; i < len(lit); i++ {
+		c := lit[i]
+		switch {
+		case c == '\\':
+			i++
+		case html && (c == '<' || c == '>' || c == '&'):
+			dst = append(dst, lit[start:i]...)
+			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
+			start = i + 1
+		case separators && c == 0xE2 && i+2 < len(lit) && lit[i+1] == 0x80 && lit[i+2]&^1 == 0xA8:
+			dst = append(dst, lit[start:i]...)
+			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[lit[i+2]&0xF])
+			start = i + 3
+			i += 2
+		}
+	}
+	return append(dst, lit[start:]...)
 }
 
 // appendShortDecimal handles floats whose shortest decimal form has at most six

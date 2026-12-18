@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 )
@@ -29,6 +30,7 @@ const (
 	ePtr
 	eAny
 	eIface
+	eRaw
 	eUnsupported
 
 	// ePtrStruct is only a field shortcut: a pointer to a struct that has
@@ -57,6 +59,12 @@ type enode struct {
 	keyKind  keyKind
 	fields   []efield
 	hot      []hotField // parallel to fields
+
+	// For maps encoded through reflect: slice types to copy entries into,
+	// the key size, and a pool of that working space.
+	keySlice, valSlice reflect.Type
+	keySize            uintptr
+	maps               sync.Pool
 }
 
 type efield struct {
@@ -131,6 +139,11 @@ func ecompile(t reflect.Type) *enode {
 	n := &enode{rtype: t, direct: isDirect(t)}
 	ecompiled[t] = n
 
+	if t == rawMessageType {
+		// Its MarshalJSON returns the bytes as they are; skip the call.
+		n.kind = eRaw
+		return n
+	}
 	if t.Kind() != reflect.Interface {
 		pt := reflect.PointerTo(t)
 		notPtr := t.Kind() != reflect.Pointer
@@ -207,6 +220,9 @@ func ecompileMap(t reflect.Type, n *enode) {
 	}
 	n.kind = eMap
 	n.elem = ecompile(t.Elem())
+	n.elemSize = t.Elem().Size()
+	n.keySize = kt.Size()
+	n.keySlice, n.valSlice = reflect.SliceOf(kt), reflect.SliceOf(t.Elem())
 	switch t {
 	case mapStrAnyType:
 		n.kind = eMapStrAny

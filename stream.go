@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math/bits"
 	"strings"
 	"sync"
 	"unsafe"
@@ -25,6 +26,9 @@ type Decoder struct {
 	scanp   int   // start of unread data in buf
 	scanned int64 // bytes consumed before buf[0]
 	rerr    error // what the reader returned last, io.EOF included
+
+	frame   frame // the value now arriving, when it spans reads
+	crowded bool  // the first read filled the buffer
 
 	std  *json.Decoder
 	base int64         // stream offset where std took over
@@ -106,14 +110,51 @@ func (dec *Decoder) Decode(v any) error {
 		d := decoder{s: unsafe.String(unsafe.SliceData(dec.buf), len(dec.buf))}
 		start := d.ws(dec.scanp)
 
-		// Decode straight from the buffer. If that works and the value is
-		// known to be complete, it was read once. If it does not, the
-		// scan below finds out whether the value is cut off, malformed,
-		// or just not something the fast path handles.
 		if start < len(dec.buf) {
+			// A value is tracked across reads by where it starts in the
+			// stream.
+			f := &dec.frame
+			if origin := dec.scanned + int64(start); f.origin != origin || !f.active {
+				*f = frame{origin: origin, active: true}
+			}
+
+			// An object or array that already took one failed attempt is
+			// arriving in pieces. Only the new bytes are scanned, for
+			// brackets and strings alone, until it closes; decoding again
+			// after every read would cost time quadratic in its size.
+			if dec.crowded {
+				f.tried, dec.crowded = true, false
+			}
+			if f.tried && (dec.buf[start] == '{' || dec.buf[start] == '[') && !f.advance(d.s, start) && dec.rerr == nil {
+				// Now and then validate what has arrived, so that input
+				// which never closes is reported instead of buffered
+				// without end.
+				if size := len(dec.buf) - start; size >= f.check {
+					if _, err := d.skip(start); err == errBail {
+						return dec.rebase(dec.handover().Decode(v))
+					}
+					// While the value is small that is cheap enough to do
+					// on every read, which reports an error exactly when
+					// encoding/json would; after that, at every fourfold
+					// growth.
+					f.check = size + 1
+					if size >= 4096 {
+						f.check = 4 * size
+					}
+				}
+				dec.refill()
+				continue
+			}
+
+			// Decode straight from the buffer. If that works and the value
+			// is known to be complete, it was read once. If it does not,
+			// the scan below finds out whether the value is cut off,
+			// malformed, or just not something the fast path handles.
+			f.tried = true
 			if end, ok := decodeAt(dec.buf, start, v); ok &&
 				(end < len(dec.buf) || dec.rerr == io.EOF || !needsLookahead(dec.buf[start])) {
 				dec.scanp = end
+				f.active = false
 				return nil
 			}
 		}
@@ -123,6 +164,7 @@ func (dec *Decoder) Decode(v any) error {
 		case err == nil && (end < len(dec.buf) || dec.rerr == io.EOF || !needsLookahead(dec.buf[start])):
 			before := dec.scanp
 			dec.scanp = end
+			dec.frame.active = false
 			err := Unmarshal(dec.buf[start:end:end], v)
 			if te, ok := err.(*json.UnmarshalTypeError); ok && stdStream.spaceInOffset && start > before {
 				shifted := *te
@@ -137,6 +179,108 @@ func (dec *Decoder) Decode(v any) error {
 		}
 		dec.refill()
 	}
+}
+
+// frame follows one object or array that arrives over several reads.
+type frame struct {
+	origin int64 // stream offset where the value starts
+	active bool
+	tried  bool // a direct decode was attempted
+	off    int  // bytes of the value scanned so far
+	depth  int
+	inStr  bool
+	esc    bool // the last byte scanned was a backslash inside a string
+	check  int  // buffered size at which to validate next
+}
+
+// advance scans the bytes of the value at s[start:] that it has not seen yet,
+// tracking only brackets and strings, and reports whether the value has
+// closed. It does not validate; the decoder does that once the value is whole.
+func (f *frame) advance(s string, start int) bool {
+	i := start + f.off
+	for i < len(s) {
+		if f.inStr {
+			if f.esc {
+				f.esc = false
+				i++
+				continue
+			}
+			j := quoteOrBackslash(s, i)
+			if j >= len(s) {
+				i = j
+				break
+			}
+			if s[j] == '\\' {
+				f.esc = true
+			} else {
+				f.inStr = false
+			}
+			i = j + 1
+			continue
+		}
+		j := nextStructural(s, i)
+		if j >= len(s) {
+			i = j
+			break
+		}
+		switch s[j] {
+		case '"':
+			f.inStr = true
+		case '{', '[':
+			f.depth++
+		case '}', ']':
+			if f.depth--; f.depth <= 0 {
+				f.off = j + 1 - start
+				return true
+			}
+		}
+		i = j + 1
+	}
+	f.off = i - start
+	return false
+}
+
+// quoteOrBackslash returns the index of the first '"' or '\' at or after i, or
+// len(s).
+func quoteOrBackslash(s string, i int) int {
+	for i+8 <= len(s) {
+		w := load64(s, i)
+		q := w ^ (lsb * '"')
+		b := w ^ (lsb * '\\')
+		if m := ((q-lsb)&^q | (b-lsb)&^b) & msb; m != 0 {
+			return i + bits.TrailingZeros64(m)>>3
+		}
+		i += 8
+	}
+	for i < len(s) && s[i] != '"' && s[i] != '\\' {
+		i++
+	}
+	return i
+}
+
+// nextStructural returns the index of the first quote or bracket at or after
+// i, or len(s). It may also stop on 'Y', 'y', '_' or DEL, which callers step
+// over.
+func nextStructural(s string, i int) int {
+	for i+8 <= len(s) {
+		w := load64(s, i)
+		q := w ^ (lsb * '"')
+		// The four brackets are 0x5B, 0x5D, 0x7B and 0x7D: equal once bit 5
+		// is set and bits 1 and 2 are cleared.
+		t := (w|lsb*0x20)&(lsb*0xF9) ^ (lsb * 0x79)
+		if m := ((q-lsb)&^q | (t-lsb)&^t) & msb; m != 0 {
+			return i + bits.TrailingZeros64(m)>>3
+		}
+		i += 8
+	}
+	for i < len(s) {
+		switch s[i] {
+		case '"', '{', '}', '[', ']':
+			return i
+		}
+		i++
+	}
+	return i
 }
 
 // decodeAt decodes the value starting at data[start] into v and returns the
@@ -212,8 +356,7 @@ func (dec *Decoder) refill() {
 		dec.buf = dec.buf[:n]
 		dec.scanp = 0
 	}
-	// Large enough that a typical request body arrives in one read.
-	const minRead = 4096
+	const minRead = 1024
 	want, exact := minRead, false
 	switch r := dec.r.(type) {
 	case *bytes.Reader:
@@ -237,7 +380,11 @@ func (dec *Decoder) refill() {
 		copy(grown, dec.buf)
 		dec.buf = grown
 	}
+	room := cap(dec.buf) - len(dec.buf)
 	n, err := dec.r.Read(dec.buf[len(dec.buf):cap(dec.buf)])
+	// A first read that fills the buffer suggests the first value is longer
+	// than that; Decode then waits for it to close before decoding it.
+	dec.crowded = dec.scanned == 0 && len(dec.buf) == 0 && !exact && n == room
 	dec.buf = dec.buf[:len(dec.buf)+n]
 	dec.rerr = err
 }
@@ -286,6 +433,7 @@ type Encoder struct {
 	err            error
 	html           bool
 	prefix, indent string
+	laidOut        []byte // indented output, reused between calls
 	indented       bytes.Buffer
 }
 
@@ -318,7 +466,7 @@ func (enc *Encoder) Encode(v any) error {
 	b, ok := e.iface((*held)[:0], v)
 	e.release(ok)
 	defer func() {
-		if cap(b) <= 1<<20 {
+		if cap(b) <= 16<<20 {
 			*held = b
 			outputs.Put(held)
 		}
@@ -338,11 +486,16 @@ func (enc *Encoder) Encode(v any) error {
 	}
 	out := b
 	if enc.prefix != "" || enc.indent != "" {
-		enc.indented.Reset()
-		if err := json.Indent(&enc.indented, b, enc.prefix, enc.indent); err != nil {
-			return err
+		if laid, ok := appendIndent(enc.laidOut[:0], b, enc.prefix, enc.indent); ok {
+			enc.laidOut = laid
+			out = laid
+		} else {
+			enc.indented.Reset()
+			if err := json.Indent(&enc.indented, b, enc.prefix, enc.indent); err != nil {
+				return err
+			}
+			out = enc.indented.Bytes()
 		}
-		out = enc.indented.Bytes()
 	}
 	if _, err := enc.w.Write(out); err != nil {
 		enc.err = err
