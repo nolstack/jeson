@@ -132,9 +132,11 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 func appendEscaped(dst []byte, s string, from int, html bool) []byte {
 	i := from
 	for {
-		// Room for the rest if nothing more in it needs escaping, plus the
-		// word that is copied whole before being cut back.
-		if need := len(s) - i + 16; cap(dst)-len(dst) < need {
+		// Room for the rest if nothing more in it needs escaping, and the
+		// closing quote. A word is only copied whole while eight bytes of
+		// input are left, so that is room enough for it too; asking for
+		// more would outgrow a buffer sized exactly by the last output.
+		if need := len(s) - i + 1; cap(dst)-len(dst) < need {
 			dst = slices.Grow(dst, need)
 		}
 		// A stretch that needs nothing: copied a word at a time, the last
