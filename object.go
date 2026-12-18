@@ -37,7 +37,13 @@ func (d *decoder) object(n *node, p unsafe.Pointer, i int) (int, error) {
 		entries := sh.entries
 		for k < len(entries) {
 			e := &entries[k]
-			if !strings.HasPrefix(s[i:], e.pre) {
+			var hit bool
+			if e.short && i+16 <= len(s) {
+				hit = (load64(s, i)^e.lo)&e.mlo|(load64(s, i+8)^e.hi)&e.mhi == 0
+			} else {
+				hit = strings.HasPrefix(s[i:], e.pre)
+			}
+			if !hit {
 				j := resync(entries, k, s[i:])
 				if j < 0 {
 					break
@@ -153,7 +159,7 @@ func (d *decoder) objectSlow(n *node, p unsafe.Pointer, sh *shape, k, i int) (in
 			if len(rec) >= maxShapeLen || i-gap > maxShapeLen {
 				learn, rec = false, nil
 			} else {
-				rec = append(rec, shapeEntry{pre: strings.Clone(s[gap:i]), field: int32(idx)})
+				rec = append(rec, newShapeEntry(strings.Clone(s[gap:i]), idx))
 			}
 		}
 

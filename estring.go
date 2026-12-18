@@ -1,0 +1,360 @@
+package jeson
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"math"
+	"math/bits"
+	"slices"
+	"strconv"
+	"unicode/utf8"
+	"unsafe"
+)
+
+const hexDigits = "0123456789abcdef"
+
+// escapeBadUTF8 records how this Go version's encoding/json writes an invalid
+// UTF-8 byte: as a six-character escape (true) or as the replacement
+// character itself. It changed between releases, so it is probed once.
+var escapeBadUTF8 = func() bool {
+	out, err := json.Marshal("\xff")
+	return err != nil || len(out) == 8
+}()
+
+// plainSafe and htmlSafe mark the ASCII bytes that can be copied into a JSON
+// string unchanged, without and with HTML escaping.
+var plainSafe, htmlSafe [utf8.RuneSelf]bool
+
+func init() {
+	for c := range plainSafe {
+		ok := c >= 0x20 && c != '"' && c != '\\'
+		plainSafe[c] = ok
+		htmlSafe[c] = ok && c != '<' && c != '>' && c != '&'
+	}
+}
+
+// cleanWord reports whether none of the eight bytes in w needs attention:
+// no control byte, quote, backslash or non-ASCII byte, and with html set no
+// '<', '>' or '&' either.
+func cleanWord(w uint64, html bool) bool { return dirtyMask(w, html) == 0 }
+
+// dirtyMask sets the high bit of each byte in w that needs attention. Bytes
+// above the first marked one may be marked spuriously; the lowest mark is
+// always right.
+func dirtyMask(w uint64, html bool) uint64 {
+	q := w ^ (lsb * '"')
+	b := w ^ (lsb * '\\')
+	m := (q-lsb)&^q | (b-lsb)&^b | (w-lsb*0x20)&^w | w
+	if html {
+		// '<' and '>' differ only in bit 1.
+		a := (w | lsb*0x02) ^ (lsb * 0x3E)
+		amp := w ^ (lsb * '&')
+		m |= (a-lsb)&^a | (amp-lsb)&^amp
+	}
+	return m & msb
+}
+
+// cleanString reports whether s can be copied into a JSON string as it is.
+func cleanString(s string, html bool) bool {
+	n := len(s)
+	if n >= 8 {
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			if !cleanWord(load64(s, i), html) {
+				return false
+			}
+		}
+		// The tail is covered by one word overlapping the previous one.
+		return i == n || cleanWord(load64(s, n-8), html)
+	}
+	safe := &plainSafe
+	if html {
+		safe = &htmlSafe
+	}
+	for i := 0; i < n; i++ {
+		if c := s[i]; c >= utf8.RuneSelf || !safe[c] {
+			return false
+		}
+	}
+	return true
+}
+
+// appendString appends s as a quoted JSON string.
+func appendString(dst []byte, s string, html bool) []byte {
+	return appendStringTail(append(dst, '"'), s, html)
+}
+
+// appendStringTail appends the contents of s and the closing quote; the
+// opening quote is already in dst. It copies eight bytes at a time and checks
+// each word as it goes, so a string that needs no escaping is read once.
+func appendStringTail(dst []byte, s string, html bool) []byte {
+	n := len(s)
+	// Room for the contents and the closing quote.
+	if cap(dst)-len(dst) < n+1 {
+		dst = slices.Grow(dst, n+1)
+	}
+	off := len(dst)
+	out := dst[off : off+n+1]
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		w := load64(s, i)
+		if dirtyMask(w, html) != 0 {
+			return appendEscaped(dst[:off+i], s, i, html)
+		}
+		binary.LittleEndian.PutUint64(out[i:], w)
+	}
+	if i < n {
+		if n >= 8 {
+			// Finish with one word overlapping the bytes already copied.
+			w := load64(s, n-8)
+			if dirtyMask(w, html) != 0 {
+				return appendEscaped(dst[:off+i], s, i, html)
+			}
+			binary.LittleEndian.PutUint64(out[n-8:], w)
+		} else {
+			safe := &plainSafe
+			if html {
+				safe = &htmlSafe
+			}
+			for ; i < n; i++ {
+				c := s[i]
+				if c >= utf8.RuneSelf || !safe[c] {
+					return appendEscaped(dst[:off+i], s, i, html)
+				}
+				out[i] = c
+			}
+		}
+	}
+	out[n] = '"'
+	return dst[:off+n+1]
+}
+
+// appendEscaped appends s[from:], which needs escaping somewhere, and the
+// closing quote.
+func appendEscaped(dst []byte, s string, from int, html bool) []byte {
+	safe := &plainSafe
+	if html {
+		safe = &htmlSafe
+	}
+	i := from
+	for i < len(s) {
+		if i+8 <= len(s) {
+			if cap(dst)-len(dst) < 8 {
+				dst = slices.Grow(dst, len(s)-i+8)
+			}
+			// Copy a whole word, then keep only the bytes before the first
+			// one that needs handling.
+			w := load64(s, i)
+			at := len(dst)
+			dst = dst[:at+8]
+			binary.LittleEndian.PutUint64(dst[at:], w)
+			m := dirtyMask(w, html)
+			if m == 0 {
+				i += 8
+				continue
+			}
+			k := bits.TrailingZeros64(m) >> 3
+			dst = dst[:at+k]
+			i += k
+		}
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if safe[c] {
+				dst = append(dst, c)
+				i++
+				continue
+			}
+			switch c {
+			case '"', '\\':
+				dst = append(dst, '\\', c)
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			if escapeBadUTF8 {
+				dst = append(dst, '\\', 'u', 'f', 'f', 'f', 'd')
+			} else {
+				dst = append(dst, 0xEF, 0xBF, 0xBD)
+			}
+		case r == 0x2028 || r == 0x2029:
+			// Line and paragraph separators are valid JSON but break
+			// JavaScript string literals.
+			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[r&0xF])
+		default:
+			dst = append(dst, s[i:i+size]...)
+		}
+		i += size
+	}
+	return append(dst, '"')
+}
+
+// appendCompact appends src, which must be one valid JSON value, without
+// insignificant whitespace. It reports false if src is not valid JSON.
+func appendCompact(dst, src []byte, html bool) ([]byte, bool) {
+	d := decoder{s: unsafe.String(unsafe.SliceData(src), len(src))}
+	end, err := d.skip(d.ws(0))
+	if err != nil || d.ws(end) != len(src) {
+		return dst, false
+	}
+	inString := false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if !inString {
+			switch c {
+			case ' ', '\t', '\n', '\r':
+				continue
+			case '"':
+				inString = true
+			}
+			dst = append(dst, c)
+			continue
+		}
+		switch {
+		case c == '\\':
+			dst = append(dst, c, src[i+1])
+			i++
+		case c == '"':
+			inString = false
+			dst = append(dst, c)
+		case html && (c == '<' || c == '>' || c == '&'):
+			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
+		case html && c == 0xE2 && i+2 < len(src) && src[i+1] == 0x80 && src[i+2]&^1 == 0xA8:
+			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[src[i+2]&0xF])
+			i += 2
+		default:
+			dst = append(dst, c)
+		}
+	}
+	return dst, true
+}
+
+// appendShortDecimal handles floats whose shortest decimal form has at most six
+// fractional digits and fifteen digits in all, such as prices or coordinates.
+//
+// For each k it takes n = round(abs*10^k) and accepts it when n/10^k is
+// exactly abs again. Both n and 10^k are exact in float64, so that division
+// is correctly rounded and the test is the same as parsing the decimal back.
+// With at most fifteen digits no other n can pass, and trying k in increasing
+// order makes the result the shortest one, which is what strconv prints.
+func appendShortDecimal(dst []byte, f, abs float64) ([]byte, bool) {
+	for k := 1; k <= 6; k++ {
+		scale := pow10[k]
+		v := abs * scale
+		n := math.Round(v)
+		if n >= 1e15 {
+			return dst, false
+		}
+		// If n/scale really is abs, v can be off from n only by the two
+		// rounding errors, under n*2.3e-16. Anything further is no match
+		// and skips the division.
+		if math.Abs(v-n) > n*3e-16 || n/scale != abs {
+			continue
+		}
+		return appendScaled(dst, f < 0, uint64(n), k), true
+	}
+	return dst, false
+}
+
+// appendScaled appends n with a decimal point before its last k digits.
+func appendScaled(dst []byte, neg bool, n uint64, k int) []byte {
+	var tmp [24]byte
+	i := len(tmp)
+	for ; k > 0; k-- {
+		i--
+		tmp[i] = byte('0' + n%10)
+		n /= 10
+	}
+	i--
+	tmp[i] = '.'
+	for {
+		i--
+		tmp[i] = byte('0' + n%10)
+		if n /= 10; n == 0 {
+			break
+		}
+	}
+	if neg {
+		i--
+		tmp[i] = '-'
+	}
+	return append(dst, tmp[i:]...)
+}
+
+// appendShortDecimal32 is appendShortDecimal for a float32 held in f. It stops
+// at six significant digits, the most for which only one decimal can read
+// back as a given float32. The division is done in float64 and then narrowed;
+// with so few digits the quotient is never close enough to a float32 rounding
+// boundary for the two-step rounding to differ from rounding once.
+func appendShortDecimal32(dst []byte, f, abs float64) ([]byte, bool) {
+	for k := 1; k <= 6; k++ {
+		scale := pow10[k]
+		n := math.Round(abs * scale)
+		if n >= 1e6 {
+			return dst, false
+		}
+		if float32(n/scale) != float32(abs) {
+			continue
+		}
+		return appendScaled(dst, f < 0, uint64(n), k), true
+	}
+	return dst, false
+}
+
+// appendFloat appends f the way encoding/json prints floats: shortest form,
+// plain decimals except for very small or very large magnitudes. It reports
+// false for NaN and infinities, which JSON cannot represent.
+func appendFloat(dst []byte, f float64, bitSize int) ([]byte, bool) {
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return dst, false
+	}
+	abs := math.Abs(f)
+	// Whole numbers small enough that every digit is significant print the
+	// same as integers. For float32 that only holds below 2^24.
+	limit := 1e15
+	if bitSize == 32 {
+		limit = 1 << 24
+	}
+	if abs < limit && f == math.Trunc(f) && (f != 0 || !math.Signbit(f)) {
+		return strconv.AppendInt(dst, int64(f), 10), true
+	}
+	if abs >= 1e-6 {
+		if bitSize == 64 {
+			if out, ok := appendShortDecimal(dst, f, abs); ok {
+				return out, true
+			}
+		} else if out, ok := appendShortDecimal32(dst, f, abs); ok {
+			return out, true
+		}
+	}
+	format := byte('f')
+	if abs != 0 {
+		if bitSize == 64 && (abs < 1e-6 || abs >= 1e21) ||
+			bitSize == 32 && (float32(abs) < 1e-6 || float32(abs) >= 1e21) {
+			format = 'e'
+		}
+	}
+	dst = strconv.AppendFloat(dst, f, format, -1, bitSize)
+	if format == 'e' {
+		// Two-digit exponents lose their leading zero: e-09 becomes e-9.
+		if n := len(dst); n >= 4 && dst[n-4] == 'e' && dst[n-2] == '0' {
+			dst[n-2] = dst[n-1]
+			dst = dst[:n-1]
+		}
+	}
+	return dst, true
+}

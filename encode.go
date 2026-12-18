@@ -1,0 +1,797 @@
+package jeson
+
+import (
+	"encoding"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"math/bits"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+)
+
+// encodeFallbacks counts Marshal calls answered by encoding/json.
+var encodeFallbacks atomic.Int64
+
+const maxEncodeDepth = 1000
+
+// encoder holds the per-call state. The output buffer itself is passed through
+// the encode functions by value so that appends stay in registers.
+type encoder struct {
+	depth   int
+	html    bool
+	scratch *scratch // map sorting space, taken from a pool on first use
+}
+
+// scratch is working space for sorting map entries. Nested maps stack their
+// entries on the same slices.
+type scratch struct {
+	keys  []string  // alternating key, value of map[string]string
+	pairs []anyPair // entries of map[string]any
+	order []sortKey
+}
+
+var scratches = sync.Pool{New: func() any { return new(scratch) }}
+
+func (e *encoder) space() *scratch {
+	if e.scratch == nil {
+		e.scratch = scratches.Get().(*scratch)
+	}
+	return e.scratch
+}
+
+// sizeHints remembers, per dynamic type, how long the last output was. Marshal
+// encodes straight into a buffer of that size and returns it, so the common
+// case has no pooled buffer and no final copy.
+var sizeHints [256]atomic.Uint32
+
+// Marshal returns the JSON encoding of v, following encoding/json.
+func Marshal(v any) ([]byte, error) {
+	typ := (*eface)(unsafe.Pointer(&v)).typ
+	hint := &sizeHints[uint64(uintptr(typ))*0x9E3779B97F4A7C15>>56]
+	last := int(hint.Load())
+	if last == 0 {
+		last = 64
+	}
+
+	e := encoder{html: true}
+	b, ok := e.iface(make([]byte, 0, last), v)
+	if s := e.scratch; s != nil {
+		if !ok {
+			// A failed encode can leave entries behind; drop references.
+			clear(s.keys[:cap(s.keys)])
+			clear(s.pairs[:cap(s.pairs)])
+			s.keys, s.pairs, s.order = s.keys[:0], s.pairs[:0], s.order[:0]
+		}
+		scratches.Put(s)
+	}
+	if !ok {
+		// Unsupported types, NaN, cycles and failing marshalers: let
+		// encoding/json produce the exact error.
+		encodeFallbacks.Add(1)
+		return json.Marshal(v)
+	}
+
+	// Rise to a longer output at once, decay toward shorter ones.
+	n := len(b)
+	if n > last {
+		hint.Store(uint32(min(n, 1<<24)))
+	} else if n < last {
+		hint.Store(uint32(last - (last-n+7)/8))
+	}
+	if cap(b) > 2*n+512 {
+		// Far too roomy to hand out; trim it.
+		b = append(make([]byte, 0, n), b...)
+	}
+	return b, nil
+}
+
+// iface encodes the dynamic value of v.
+func (e *encoder) iface(b []byte, v any) ([]byte, bool) {
+	ef := (*eface)(unsafe.Pointer(&v))
+	// The types generic JSON data is made of skip the plan lookup.
+	switch ef.typ {
+	case nil:
+		return append(b, "null"...), true
+	case typString:
+		return appendString(b, *(*string)(ef.data), e.html), true
+	case typFloat64:
+		return appendFloat(b, *(*float64)(ef.data), 64)
+	case typBool:
+		return appendBool(b, *(*bool)(ef.data)), true
+	case typMapStrAny:
+		// A map is pointer-shaped: the data word is the map itself.
+		return e.mapStrAny(b, *(*map[string]any)(unsafe.Pointer(&ef.data)))
+	case typSliceAny:
+		return e.listAny(b, *(*[]any)(ef.data))
+	}
+	n := elookup(ef.typ, v)
+	if !n.direct {
+		return e.value(b, n, ef.data, false, false)
+	}
+	// The data word is the value itself. A plain pointer is followed right
+	// away; anything else pointer-shaped gets an address to be read from.
+	if n.kind == ePtr && !n.methods {
+		if ef.data == nil {
+			return append(b, "null"...), true
+		}
+		if e.depth++; e.depth > maxEncodeDepth {
+			return b, false
+		}
+		b, ok := e.value(b, n.elem, ef.data, true, false)
+		e.depth--
+		return b, ok
+	}
+	w := new(unsafe.Pointer)
+	*w = ef.data
+	return e.value(b, n, unsafe.Pointer(w), false, false)
+}
+
+// value encodes the value of type n.rtype at p. addr says whether Go would
+// consider it addressable, which decides if pointer-receiver marshalers apply.
+// quoted wraps scalars in a JSON string, for the ",string" tag option.
+func (e *encoder) value(b []byte, n *enode, p unsafe.Pointer, addr, quoted bool) ([]byte, bool) {
+	if n.methods {
+		if out, handled, ok := e.viaMethod(b, n, p, addr); handled {
+			return out, ok
+		}
+	}
+	switch n.kind {
+	case eString:
+		s := *(*string)(p)
+		if quoted {
+			inner := appendString(nil, s, e.html)
+			s = unsafe.String(unsafe.SliceData(inner), len(inner))
+		}
+		return appendString(b, s, e.html), true
+	case eStruct:
+		return e.structure(b, n, p, addr)
+	case ePtr:
+		ptr := *(*unsafe.Pointer)(p)
+		if ptr == nil {
+			return append(b, "null"...), true
+		}
+		if e.depth++; e.depth > maxEncodeDepth {
+			return b, false
+		}
+		b, ok := e.value(b, n.elem, ptr, true, quoted)
+		e.depth--
+		return b, ok
+	case eSlice:
+		h := (*sliceHeader)(p)
+		if h.data == nil {
+			return append(b, "null"...), true
+		}
+		return e.list(b, n, h.data, h.len, true)
+	case eArray:
+		return e.list(b, n, p, n.length, addr)
+	case eAny:
+		return e.nested(b, *(*any)(p))
+	case eIface:
+		return e.nested(b, ifaceToAny(n.rtype, p))
+	case eMapStrAny:
+		return e.mapStrAny(b, *(*map[string]any)(p))
+	case eMapStrStr:
+		return e.mapStrStr(b, *(*map[string]string)(p)), true
+	case eMap:
+		return e.mapReflect(b, n, p)
+	case eBytes:
+		src := *(*[]byte)(p)
+		if src == nil {
+			return append(b, "null"...), true
+		}
+		b = append(b, '"')
+		b = base64.StdEncoding.AppendEncode(b, src)
+		return append(b, '"'), true
+	case eUnsupported:
+		return b, false
+	}
+
+	// Scalars that the ",string" option can wrap in quotes.
+	if quoted {
+		b = append(b, '"')
+	}
+	switch n.kind {
+	case eBool:
+		b = appendBool(b, *(*bool)(p))
+	case eInt:
+		b = strconv.AppendInt(b, readInt(p, n.size), 10)
+	case eUint:
+		b = strconv.AppendUint(b, readUint(p, n.size), 10)
+	case eFloat64:
+		var ok bool
+		if b, ok = appendFloat(b, *(*float64)(p), 64); !ok {
+			return b, false
+		}
+	case eFloat32:
+		var ok bool
+		if b, ok = appendFloat(b, float64(*(*float32)(p)), 32); !ok {
+			return b, false
+		}
+	case eNumber:
+		s := *(*string)(p)
+		if s == "" {
+			s = "0"
+		}
+		d := decoder{s: s}
+		if end, err := d.skipNumber(0); err != nil || end != len(s) {
+			return b, false
+		}
+		b = append(b, s...)
+	default:
+		return b, false
+	}
+	if quoted {
+		b = append(b, '"')
+	}
+	return b, true
+}
+
+func appendBool(b []byte, v bool) []byte {
+	if v {
+		return append(b, "true"...)
+	}
+	return append(b, "false"...)
+}
+
+func (e *encoder) nested(b []byte, v any) ([]byte, bool) {
+	if e.depth++; e.depth > maxEncodeDepth {
+		return b, false
+	}
+	b, ok := e.iface(b, v)
+	e.depth--
+	return b, ok
+}
+
+// viaMethod applies MarshalJSON or MarshalText when the type has one that is
+// usable here. Pointer-receiver methods count only for addressable values; a
+// value-receiver MarshalJSON still beats a pointer-receiver MarshalText.
+func (e *encoder) viaMethod(b []byte, n *enode, p unsafe.Pointer, addr bool) (out []byte, handled, ok bool) {
+	switch {
+	case n.addrM && addr:
+		out, ok = e.marshalJSON(b, reflect.NewAt(n.rtype, p).Interface().(json.Marshaler))
+		return out, true, ok
+	case n.valM:
+		recv, null := n.receiver(p)
+		if null {
+			return append(b, "null"...), true, true
+		}
+		out, ok = e.marshalJSON(b, recv.(json.Marshaler))
+		return out, true, ok
+	case n.addrTM && addr:
+		out, ok = e.marshalText(b, reflect.NewAt(n.rtype, p).Interface().(encoding.TextMarshaler))
+		return out, true, ok
+	case n.valTM:
+		recv, null := n.receiver(p)
+		if null {
+			return append(b, "null"...), true, true
+		}
+		out, ok = e.marshalText(b, recv.(encoding.TextMarshaler))
+		return out, true, ok
+	}
+	return b, false, false
+}
+
+// receiver returns a pointer to the value at p as an interface, so that its
+// value-receiver methods can be called without copying it. For pointer types
+// it returns the pointer itself, and null when that pointer is nil.
+func (n *enode) receiver(p unsafe.Pointer) (recv any, null bool) {
+	if n.rtype.Kind() != reflect.Pointer {
+		return reflect.NewAt(n.rtype, p).Interface(), false
+	}
+	ptr := *(*unsafe.Pointer)(p)
+	if ptr == nil {
+		return nil, true
+	}
+	return reflect.NewAt(n.rtype.Elem(), ptr).Interface(), false
+}
+
+func (e *encoder) marshalJSON(b []byte, m json.Marshaler) ([]byte, bool) {
+	out, err := m.MarshalJSON()
+	if err != nil {
+		return b, false
+	}
+	return appendCompact(b, out, e.html)
+}
+
+func (e *encoder) marshalText(b []byte, m encoding.TextMarshaler) ([]byte, bool) {
+	out, err := m.MarshalText()
+	if err != nil {
+		return b, false
+	}
+	return appendString(b, unsafe.String(unsafe.SliceData(out), len(out)), e.html), true
+}
+
+func typeWord(v any) unsafe.Pointer { return (*eface)(unsafe.Pointer(&v)).typ }
+
+var (
+	typString    = typeWord("")
+	typFloat64   = typeWord(float64(0))
+	typBool      = typeWord(false)
+	typMapStrAny = typeWord(map[string]any(nil))
+	typSliceAny  = typeWord([]any(nil))
+)
+
+func (e *encoder) listAny(b []byte, list []any) ([]byte, bool) {
+	if list == nil {
+		return append(b, "null"...), true
+	}
+	if len(list) == 0 {
+		return append(b, '[', ']'), true
+	}
+	if e.depth++; e.depth > maxEncodeDepth {
+		return b, false
+	}
+	open := len(b)
+	var ok bool
+	for _, v := range list {
+		b = append(b, ',')
+		if b, ok = e.iface(b, v); !ok {
+			return b, false
+		}
+	}
+	b[open] = '['
+	e.depth--
+	return append(b, ']'), true
+}
+
+func (e *encoder) list(b []byte, n *enode, data unsafe.Pointer, length int, addr bool) ([]byte, bool) {
+	if length == 0 {
+		return append(b, '[', ']'), true
+	}
+	if e.depth++; e.depth > maxEncodeDepth {
+		return b, false
+	}
+	elem, size := n.elem, n.elemSize
+
+	// Tight loops for element types without methods of their own.
+	if !elem.methods {
+		open := len(b)
+		switch elem.kind {
+		case eString:
+			for _, s := range unsafe.Slice((*string)(data), length) {
+				b = append(b, ',')
+				b = appendString(b, s, e.html)
+			}
+		case eInt:
+			for k := range length {
+				b = append(b, ',')
+				b = strconv.AppendInt(b, readInt(unsafe.Add(data, uintptr(k)*size), elem.size), 10)
+			}
+		case eUint:
+			for k := range length {
+				b = append(b, ',')
+				b = strconv.AppendUint(b, readUint(unsafe.Add(data, uintptr(k)*size), elem.size), 10)
+			}
+		case eBool:
+			for _, v := range unsafe.Slice((*bool)(data), length) {
+				b = append(b, ',')
+				b = appendBool(b, v)
+			}
+		case eFloat64:
+			var ok bool
+			for _, f := range unsafe.Slice((*float64)(data), length) {
+				b = append(b, ',')
+				if b, ok = appendFloat(b, f, 64); !ok {
+					return b, false
+				}
+			}
+		case eStruct:
+			var ok bool
+			for k := range length {
+				b = append(b, ',')
+				if b, ok = e.structure(b, elem, unsafe.Add(data, uintptr(k)*size), addr); !ok {
+					return b, false
+				}
+			}
+		default:
+			open = -1
+		}
+		if open >= 0 {
+			b[open] = '['
+			e.depth--
+			return append(b, ']'), true
+		}
+	}
+
+	// The leading comma of the first element is turned into the bracket.
+	open := len(b)
+	var ok bool
+	for k := range length {
+		b = append(b, ',')
+		if b, ok = e.value(b, elem, unsafe.Add(data, uintptr(k)*size), addr, false); !ok {
+			return b, false
+		}
+	}
+	b[open] = '['
+	e.depth--
+	return append(b, ']'), true
+}
+
+func (e *encoder) structure(b []byte, n *enode, p unsafe.Pointer, addr bool) ([]byte, bool) {
+	if e.depth++; e.depth > maxEncodeDepth {
+		return b, false
+	}
+	html := e.html
+	variant := 0
+	if html {
+		variant = 1
+	}
+	// Every key is written with a leading comma; the first one is turned into
+	// the opening brace afterwards.
+	open := len(b)
+fields:
+	for i := range n.fields {
+		f := &n.fields[i]
+		fp, faddr := p, addr
+		if f.hops != nil {
+			for h := range f.hops {
+				fp = *(*unsafe.Pointer)(unsafe.Add(fp, f.hops[h].offset))
+				if fp == nil {
+					continue fields
+				}
+			}
+			faddr = true
+		}
+		fp = unsafe.Add(fp, f.offset)
+		if f.conditional {
+			if f.omitEmpty && isEmpty(f, fp) {
+				continue
+			}
+			if f.isZero != nil && f.isZero(reflect.NewAt(f.ftype, fp).Elem()) {
+				continue
+			}
+		}
+		if kw := &f.words[variant]; kw.n != 0 && cap(b)-len(b) >= 16 {
+			// Two word stores; the bytes past the key get overwritten.
+			at := len(b)
+			b = b[:at+16]
+			binary.LittleEndian.PutUint64(b[at:], kw.lo)
+			binary.LittleEndian.PutUint64(b[at+8:], kw.hi)
+			b = b[:at+kw.n]
+		} else if html {
+			b = append(b, f.keyHTML...)
+		} else {
+			b = append(b, f.key...)
+		}
+		switch f.fast {
+		case eString:
+			// The key already ends with the opening quote.
+			b = appendStringTail(b, *(*string)(fp), html)
+		case eInt:
+			b = strconv.AppendInt(b, readInt(fp, f.size), 10)
+		case eUint:
+			b = strconv.AppendUint(b, readUint(fp, f.size), 10)
+		case eBool:
+			b = appendBool(b, *(*bool)(fp))
+		case eFloat64:
+			var ok bool
+			if b, ok = appendFloat(b, *(*float64)(fp), 64); !ok {
+				return b, false
+			}
+		case eStruct:
+			var ok bool
+			if b, ok = e.structure(b, f.node, fp, faddr); !ok {
+				return b, false
+			}
+		case eSlice:
+			h := (*sliceHeader)(fp)
+			if h.data == nil {
+				b = append(b, "null"...)
+				continue
+			}
+			var ok bool
+			if b, ok = e.list(b, f.node, h.data, h.len, true); !ok {
+				return b, false
+			}
+		default:
+			var ok bool
+			if b, ok = e.value(b, f.node, fp, faddr, f.quoted); !ok {
+				return b, false
+			}
+		}
+	}
+	e.depth--
+	if len(b) == open {
+		return append(b, '{', '}'), true
+	}
+	b[open] = '{'
+	return append(b, '}'), true
+}
+
+// isEmpty implements omitempty: false, zero numbers, nil pointers and
+// interfaces, and zero-length strings, slices, maps and arrays.
+func isEmpty(f *efield, p unsafe.Pointer) bool {
+	switch f.ftype.Kind() {
+	case reflect.Bool:
+		return !*(*bool)(p)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return readUint(p, uint8(f.ftype.Size())) == 0
+	case reflect.Float32:
+		return *(*float32)(p) == 0
+	case reflect.Float64:
+		return *(*float64)(p) == 0
+	case reflect.String:
+		return len(*(*string)(p)) == 0
+	case reflect.Slice:
+		return (*sliceHeader)(p).len == 0
+	case reflect.Pointer, reflect.Interface:
+		return *(*unsafe.Pointer)(p) == nil
+	case reflect.Map:
+		return *(*unsafe.Pointer)(p) == nil || reflect.NewAt(f.ftype, p).Elem().Len() == 0
+	case reflect.Array:
+		return f.ftype.Len() == 0
+	}
+	return false
+}
+
+func readInt(p unsafe.Pointer, size uint8) int64 {
+	switch size {
+	case 1:
+		return int64(*(*int8)(p))
+	case 2:
+		return int64(*(*int16)(p))
+	case 4:
+		return int64(*(*int32)(p))
+	}
+	return *(*int64)(p)
+}
+
+func readUint(p unsafe.Pointer, size uint8) uint64 {
+	switch size {
+	case 1:
+		return uint64(*(*uint8)(p))
+	case 2:
+		return uint64(*(*uint16)(p))
+	case 4:
+		return uint64(*(*uint32)(p))
+	}
+	return *(*uint64)(p)
+}
+
+func (e *encoder) mapStrAny(b []byte, m map[string]any) ([]byte, bool) {
+	if m == nil {
+		return append(b, "null"...), true
+	}
+	if len(m) == 0 {
+		return append(b, '{', '}'), true
+	}
+	if e.depth++; e.depth > maxEncodeDepth {
+		return b, false
+	}
+	s := e.space()
+	start, first := len(s.pairs), len(s.order)
+	shared := -1
+	for k, v := range m {
+		if shared < 0 {
+			shared = len(k)
+		} else {
+			shared = commonPrefix(s.pairs[start].key, k, shared)
+		}
+		s.pairs = append(s.pairs, anyPair{k, v})
+	}
+	for i, kv := range s.pairs[start:] {
+		s.order = append(s.order, sortKey{keyPrefix(kv.key[shared:]), int32(i)})
+	}
+	pairs := s.pairs[start:]
+	sortOrder(s.order[first:], func(x, y int32) int { return strings.Compare(pairs[x].key, pairs[y].key) })
+
+	open := len(b)
+	for i := first; i < first+len(m); i++ {
+		// Nested maps may reallocate the scratch slices, so index them
+		// afresh each time.
+		kv := s.pairs[start+int(s.order[i].idx)]
+		b = append(b, ',', '"')
+		b = appendStringTail(b, kv.key, e.html)
+		b = append(b, ':')
+		var ok bool
+		if b, ok = e.iface(b, kv.val); !ok {
+			return b, false
+		}
+	}
+	b[open] = '{'
+	clear(s.pairs[start:])
+	s.pairs, s.order = s.pairs[:start], s.order[:first]
+	e.depth--
+	return append(b, '}'), true
+}
+
+// sortKey orders map entries by the eight key bytes that follow the prefix
+// all keys share, read as one big-endian number; idx is the entry's position.
+type sortKey struct {
+	prefix uint64
+	idx    int32
+}
+
+func commonPrefix(a, b string, limit int) int {
+	n := min(limit, len(a), len(b))
+	i := 0
+	for i+8 <= n && load64(a, i) == load64(b, i) {
+		i += 8
+	}
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+func keyPrefix(rest string) uint64 {
+	if len(rest) >= 8 {
+		return bits.ReverseBytes64(load64(rest, 0))
+	}
+	var p uint64
+	for i := 0; i < len(rest); i++ {
+		p |= uint64(rest[i]) << (56 - 8*i)
+	}
+	return p
+}
+
+// sortOrder sorts by prefix; tie compares the full keys of two entries whose
+// prefixes are equal.
+func sortOrder(o []sortKey, tie func(x, y int32) int) {
+	if len(o) > 48 {
+		slices.SortFunc(o, func(x, y sortKey) int {
+			switch {
+			case x.prefix < y.prefix:
+				return -1
+			case x.prefix > y.prefix:
+				return 1
+			}
+			return tie(x.idx, y.idx)
+		})
+		return
+	}
+	for i := 1; i < len(o); i++ {
+		x := o[i]
+		j := i
+		for j > 0 && (o[j-1].prefix > x.prefix || o[j-1].prefix == x.prefix && tie(o[j-1].idx, x.idx) > 0) {
+			o[j] = o[j-1]
+			j--
+		}
+		o[j] = x
+	}
+}
+
+type anyPair struct {
+	key string
+	val any
+}
+
+func (e *encoder) mapStrStr(b []byte, m map[string]string) []byte {
+	if m == nil {
+		return append(b, "null"...)
+	}
+	if len(m) == 0 {
+		return append(b, '{', '}')
+	}
+	// Keys and values go on the scratch stack as alternating strings.
+	s := e.space()
+	start, first := len(s.keys), len(s.order)
+	shared := -1
+	for k, v := range m {
+		if shared < 0 {
+			shared = len(k)
+		} else {
+			shared = commonPrefix(s.keys[start], k, shared)
+		}
+		s.keys = append(s.keys, k, v)
+	}
+	kv := s.keys[start:]
+	for i := 0; i < len(kv); i += 2 {
+		s.order = append(s.order, sortKey{keyPrefix(kv[i][shared:]), int32(i)})
+	}
+	sortOrder(s.order[first:], func(x, y int32) int { return strings.Compare(kv[x], kv[y]) })
+
+	open := len(b)
+	for _, o := range s.order[first:] {
+		b = append(b, ',', '"')
+		b = appendStringTail(b, kv[o.idx], e.html)
+		b = append(b, ':', '"')
+		b = appendStringTail(b, kv[o.idx+1], e.html)
+	}
+	b[open] = '{'
+	clear(kv)
+	s.keys, s.order = s.keys[:start], s.order[:first]
+	return append(b, '}')
+}
+
+type mapPair struct {
+	key string
+	val reflect.Value
+}
+
+// mapReflect encodes any other map type with its keys sorted as strings.
+func (e *encoder) mapReflect(b []byte, n *enode, p unsafe.Pointer) ([]byte, bool) {
+	mv := reflect.NewAt(n.rtype, p).Elem()
+	if mv.IsNil() {
+		return append(b, "null"...), true
+	}
+	if e.depth++; e.depth > maxEncodeDepth {
+		return b, false
+	}
+	pairs := make([]mapPair, 0, mv.Len())
+	for it := mv.MapRange(); it.Next(); {
+		k := it.Key()
+		var ks string
+		switch n.keyKind {
+		case keyString:
+			ks = k.String()
+		case keyText:
+			if k.Kind() != reflect.Pointer || !k.IsNil() {
+				text, err := k.Interface().(encoding.TextMarshaler).MarshalText()
+				if err != nil {
+					return b, false
+				}
+				ks = string(text)
+			}
+		case keyInt:
+			ks = strconv.FormatInt(k.Int(), 10)
+		case keyUint:
+			ks = strconv.FormatUint(k.Uint(), 10)
+		}
+		pairs = append(pairs, mapPair{ks, it.Value()})
+	}
+	slices.SortFunc(pairs, func(x, y mapPair) int {
+		switch {
+		case x.key < y.key:
+			return -1
+		case x.key > y.key:
+			return 1
+		}
+		return 0
+	})
+
+	// Map values are not addressable; each is copied into one reused slot.
+	slot := reflect.New(n.rtype.Elem())
+	b = append(b, '{')
+	for i, kv := range pairs {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = appendString(b, kv.key, e.html)
+		b = append(b, ':')
+		slot.Elem().Set(kv.val)
+		var ok bool
+		if b, ok = e.value(b, n.elem, slot.UnsafePointer(), false, false); !ok {
+			return b, false
+		}
+	}
+	e.depth--
+	return append(b, '}'), true
+}
+
+// ifaceToAny converts the value of non-empty interface type t at p to an
+// empty interface.
+func ifaceToAny(t reflect.Type, p unsafe.Pointer) any {
+	type iface struct{ tab, data unsafe.Pointer }
+	in := (*iface)(p)
+	if in.tab == nil {
+		return nil
+	}
+	if !itabLayoutOK {
+		return reflect.NewAt(t, p).Elem().Interface()
+	}
+	var out any
+	ef := (*eface)(unsafe.Pointer(&out))
+	// The method table's second word is the dynamic type.
+	ef.typ = *(*unsafe.Pointer)(unsafe.Add(in.tab, unsafe.Sizeof(uintptr(0))))
+	ef.data = in.data
+	return out
+}
+
+// itabLayoutOK confirms at startup that the layout ifaceToAny relies on holds
+// in this Go version; if not, it goes through reflect instead.
+var itabLayoutOK = func() bool {
+	type iface struct{ tab, data unsafe.Pointer }
+	var probe error = errBail
+	var want any = errBail
+	in := (*iface)(unsafe.Pointer(&probe))
+	got := *(*unsafe.Pointer)(unsafe.Add(in.tab, unsafe.Sizeof(uintptr(0))))
+	return got == (*eface)(unsafe.Pointer(&want)).typ
+}()

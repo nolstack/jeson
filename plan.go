@@ -2,6 +2,7 @@ package jeson
 
 import (
 	"encoding"
+	"encoding/binary"
 	"encoding/json"
 	"maps"
 	"reflect"
@@ -104,6 +105,32 @@ type shape struct {
 type shapeEntry struct {
 	pre   string
 	field int32 // -1 skips the value
+
+	// For pre of at most 16 bytes: its bytes as two little-endian words and
+	// the masks selecting them, so a match is two compares instead of a
+	// call. short is false for longer ones.
+	short            bool
+	lo, hi, mlo, mhi uint64
+}
+
+func newShapeEntry(pre string, field int) shapeEntry {
+	e := shapeEntry{pre: pre, field: int32(field)}
+	if n := len(pre); n <= 16 {
+		var buf [16]byte
+		copy(buf[:], pre)
+		e.short = true
+		e.lo, e.hi = binary.LittleEndian.Uint64(buf[:8]), binary.LittleEndian.Uint64(buf[8:])
+		e.mlo, e.mhi = byteMask(min(n, 8)), byteMask(max(n-8, 0))
+	}
+	return e
+}
+
+// byteMask covers the low n bytes of a word.
+func byteMask(n int) uint64 {
+	if n >= 8 {
+		return ^uint64(0)
+	}
+	return 1<<(8*n) - 1
 }
 
 const maxShapes = 4

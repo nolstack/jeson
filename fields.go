@@ -18,13 +18,15 @@ type hop struct {
 }
 
 type candidate struct {
-	name   string
-	tagged bool
-	quoted bool
-	index  []int
-	offset uintptr
-	hops   []hop
-	typ    reflect.Type
+	name      string
+	tagged    bool
+	quoted    bool
+	omitEmpty bool
+	omitZero  bool
+	index     []int
+	offset    uintptr
+	hops      []hop
+	typ       reflect.Type
 }
 
 type embedded struct {
@@ -78,7 +80,9 @@ func structFields(t reflect.Type) []candidate {
 					c := candidate{
 						name: name, tagged: name != "", index: index,
 						offset: offset, hops: e.hops, typ: sf.Type,
-						quoted: hasOption(opts, "string") && isScalar(ft.Kind()),
+						quoted:    hasOption(opts, "string") && isScalar(ft.Kind()),
+						omitEmpty: hasOption(opts, "omitempty"),
+						omitZero:  hasOption(opts, "omitzero"),
 					}
 					if c.name == "" {
 						c.name = sf.Name

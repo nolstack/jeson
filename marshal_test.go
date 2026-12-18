@@ -1,0 +1,407 @@
+package jeson_test
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"math/rand/v2"
+	"net"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"jeson"
+)
+
+func checkMarshal(t testing.TB, v any) {
+	t.Helper()
+	want, wantErr := json.Marshal(v)
+	got, gotErr := jeson.Marshal(v)
+	if errText(wantErr) != errText(gotErr) {
+		t.Errorf("%T %+v:\nstd   err %v\njeson err %v", v, v, wantErr, gotErr)
+	} else if string(want) != string(got) {
+		t.Errorf("%T:\nwant %s\ngot  %s", v, want, got)
+	}
+}
+
+// Marshalers in every receiver combination.
+type valM struct{ N int }
+
+func (v valM) MarshalJSON() ([]byte, error) { return fmt.Appendf(nil, `{"valM": %d}`, v.N), nil }
+
+type ptrM struct{ N int }
+
+func (p *ptrM) MarshalJSON() ([]byte, error) { return fmt.Appendf(nil, `[ "ptrM" , %d ]`, p.N), nil }
+
+type valTM struct{ N int }
+
+func (v valTM) MarshalText() ([]byte, error) { return fmt.Appendf(nil, "valTM<%d>&", v.N), nil }
+
+type ptrTM struct{ N int }
+
+func (p *ptrTM) MarshalText() ([]byte, error) { return fmt.Appendf(nil, "ptrTM %d", p.N), nil }
+
+// ptrMvalTM has a pointer-receiver MarshalJSON and a value-receiver
+// MarshalText: which one applies depends on addressability.
+type ptrMvalTM struct{ N int }
+
+func (p *ptrMvalTM) MarshalJSON() ([]byte, error) { return fmt.Appendf(nil, `"json %d"`, p.N), nil }
+func (v ptrMvalTM) MarshalText() ([]byte, error)  { return fmt.Appendf(nil, "text %d", v.N), nil }
+
+type valMptrTM struct{ N int }
+
+func (v valMptrTM) MarshalJSON() ([]byte, error)  { return fmt.Appendf(nil, `"json %d"`, v.N), nil }
+func (p *valMptrTM) MarshalText() ([]byte, error) { return fmt.Appendf(nil, "text %d", p.N), nil }
+
+type failM struct{}
+
+func (failM) MarshalJSON() ([]byte, error) { return nil, errors.New("failM: no") }
+
+type badM struct{ out string }
+
+func (b badM) MarshalJSON() ([]byte, error) { return []byte(b.out), nil }
+
+type mapM map[string]int
+
+func (m mapM) MarshalJSON() ([]byte, error) { return fmt.Appendf(nil, `%d`, len(m)), nil }
+
+type byteM uint8
+
+func (b byteM) MarshalJSON() ([]byte, error) { return fmt.Appendf(nil, `"b%d"`, uint8(b)), nil }
+
+type keyTM struct{ A, B int }
+
+func (k keyTM) MarshalText() ([]byte, error) { return fmt.Appendf(nil, "%d:%d", k.A, k.B), nil }
+
+type zeroPtr struct{ N int }
+
+func (z *zeroPtr) IsZero() bool { return z == nil || z.N == 42 }
+
+type methods struct {
+	V   valM
+	P   ptrM
+	T   valTM
+	PT  ptrTM
+	X   ptrMvalTM
+	Y   valMptrTM
+	PV  *valM
+	PP  *ptrM
+	PX  *ptrMvalTM
+	Vs  []ptrM
+	Arr [2]ptrM
+	Map map[string]ptrM
+	MX  map[string]ptrMvalTM
+	Any any
+	M   mapM
+	Bs  []byteM
+}
+
+type omits struct {
+	B   bool           `json:"b,omitempty"`
+	I   int            `json:"i,omitempty"`
+	U8  uint8          `json:"u8,omitempty"`
+	F   float64        `json:"f,omitempty"`
+	F32 float32        `json:"f32,omitempty"`
+	S   string         `json:"s,omitempty"`
+	P   *int           `json:"p,omitempty"`
+	L   []int          `json:"l,omitempty"`
+	M   map[string]int `json:"m,omitempty"`
+	A   [0]int         `json:"a,omitempty"`
+	A2  [2]int         `json:"a2,omitempty"`
+	E   any            `json:"e,omitempty"`
+	St  base           `json:"st,omitempty"`
+	T   time.Time      `json:"t,omitempty"`
+
+	ZT  time.Time `json:"zt,omitzero"`
+	ZI  int       `json:"zi,omitzero"`
+	ZS  base      `json:"zs,omitzero"`
+	ZP  zeroPtr   `json:"zp,omitzero"`
+	ZPP *zeroPtr  `json:"zpp,omitzero"`
+	ZE  any       `json:"ze,omitzero,omitempty"`
+}
+
+type directs struct {
+	One  struct{ P *int }
+	Arr  [1]*edge
+	Wrap struct{ M map[string]int }
+	Any1 any
+	Any2 any
+	Any3 any
+	Err  error
+	Str  fmt.Stringer
+}
+
+type htmlKeys struct {
+	A string `json:"<a&b>"`
+	B string `json:"plain"`
+}
+
+type selfRef struct {
+	Name string
+	Next *selfRef
+}
+
+func marshalValues() []any {
+	seven := 7
+	allCtl := make([]byte, 0, 40)
+	for c := range byte(0x20) {
+		allCtl = append(allCtl, c)
+	}
+	cycle := &selfRef{Name: "loop"}
+	cycle.Next = cycle
+	deep := &selfRef{Name: "end"}
+	for range 1100 {
+		deep = &selfRef{Name: "n", Next: deep}
+	}
+	raw := json.RawMessage(`{"a": [1, 2], "h": "<&>"}`)
+	fullMethods := methods{
+		V: valM{1}, P: ptrM{2}, T: valTM{3}, PT: ptrTM{4}, X: ptrMvalTM{5}, Y: valMptrTM{6},
+		PV: &valM{7}, PP: &ptrM{8}, PX: &ptrMvalTM{9},
+		Vs: []ptrM{{10}, {11}}, Arr: [2]ptrM{{12}, {13}},
+		Map: map[string]ptrM{"k": {14}}, MX: map[string]ptrMvalTM{"k": {15}},
+		Any: ptrM{16}, M: mapM{"a": 1}, Bs: []byteM{1, 2},
+	}
+	return []any{
+		nil, true, false, 0, -1, math.MinInt64, uint64(math.MaxUint64), int8(-128), uint8(255), uintptr(9),
+		0.0, math.Copysign(0, -1), 1.0, -1.5, 0.1, 1e20, 1e21, 1e22, 1e-6, 1e-7, 123456789.123, 5e-324,
+		math.MaxFloat64, 1e15, 999999999999999.0, 1e15 + 0.5, 4503599627370497.5, float64(1 << 53),
+		float32(0.1), float32(1e21), float32(1e20), float32(1e-7), float32(1e-6), float32(16777216), float32(3.4e38),
+		math.NaN(), math.Inf(1), float32(math.Inf(-1)),
+		[]float64{1, 2.5, 1e100, 1e-100}, []float32{1, 2.5},
+
+		"", "plain", "with \"quotes\" and \\ backslash", string(allCtl), "html <b>&amp;</b>",
+		"line\u2028sep\u2029para", "bad \xff utf8 \xe2\x80 end", "\x7f del", "héllo wörld ☕ 😀",
+		strings.Repeat("a", 100), strings.Repeat("a", 37) + "\n" + strings.Repeat("b", 41),
+		strings.Repeat("é", 20), "1234567<", "12345678&", "123456789>", "\xe2\x80\xa8 raw sep",
+		myStr("named"), json.Number(""), json.Number("12.50"), json.Number("bad"), json.Number("1e5"),
+
+		[]byte(nil), []byte{}, []byte("hello"), [3]byte{1, 2, 3}, []byteM{1, 2}, []uint8{0, 255},
+		[]int(nil), []int{}, []int{1, 2, 3}, [0]int{}, [2]string{"a", "b"}, []any{1, "a", nil, []any{}},
+		[][]string{{"a"}, nil, {}},
+
+		map[string]int(nil), map[string]int{}, map[string]int{"b": 2, "a": 1, "<c>": 3},
+		map[int]string{3: "c", -1: "a", 20: "b"}, map[uint8]bool{2: true, 10: false},
+		map[myStr]any{"z": 1, "a": []int{1}}, map[keyTM]int{{1, 2}: 1, {0, 5}: 2},
+		map[string]any{"n": nil, "s": "x", "m": map[string]any{"k": 1.5}, "l": []any{true}},
+		map[string]string{"k": "v", "a": "<x>"}, map[string]string(nil),
+		map[float64]int{1: 1}, map[string]chan int{"c": nil}, map[string]ptrM{"a": {1}},
+		map[string]*ptrM{"a": {1}, "b": nil}, map[string]valTM{"a": {1}},
+		map[bool]int{true: 1},
+
+		valM{1}, &valM{2}, ptrM{3}, &ptrM{4}, valTM{5}, &valTM{6}, ptrTM{7}, &ptrTM{8},
+		ptrMvalTM{9}, &ptrMvalTM{10}, valMptrTM{11}, &valMptrTM{12},
+		(*valM)(nil), (*ptrM)(nil), (*valTM)(nil), mapM(nil), mapM{"a": 1},
+		[]valM{{1}}, []ptrM{{1}}, [1]ptrM{{1}}, &[1]ptrM{{1}}, []*ptrM{{1}, nil},
+		failM{}, &failM{}, []any{1, failM{}},
+		badM{`{"a":}`}, badM{``}, badM{` [1, 2 , "<&>" ] `}, badM{"\"\u2028\""}, badM{`1 2`},
+		fullMethods, &fullMethods, methods{}, &methods{},
+
+		omits{}, &omits{},
+		omits{B: true, I: 1, U8: 1, F: math.Copysign(0, -1), F32: 1, S: "s", P: &seven, L: []int{}, M: map[string]int{},
+			E: 0, ZI: 1, ZP: zeroPtr{42}, ZPP: &zeroPtr{42}, ZE: 0},
+		omits{L: []int{1}, M: map[string]int{"a": 1}, ZT: time.Unix(0, 0).UTC(), ZP: zeroPtr{1}, ZPP: &zeroPtr{1}, ZE: ""},
+		quoted{Int: 5, U8: 6, F: 1.5, B: true, S: `q"<`, P: &seven, L: []int{1}}, quoted{},
+		embedAmbiguous{base: base{ID: 1, Name: "n"}, inner: &inner{Name: "i", Extra: "e"}, hidden: hidden{"h", 2}, Own: "o"},
+		embedAmbiguous{}, embedShadow{base: base{1, "b"}, Name: "outer"}, embedTagged{Base: base{1, "b"}, myInt: 3, MyStr: "s"},
+		embedTwice{}, embedFixed{}, embedFixed{hidden: &hidden{"h", 1}, Free: 2},
+		htmlKeys{"1", "2"}, folds{Key: "k"}, odd{}, &odd{}, containers{}, maps{}, custom{},
+
+		directs{}, &directs{},
+		directs{
+			One: struct{ P *int }{&seven}, Arr: [1]*edge{{S: "in"}},
+			Wrap: struct{ M map[string]int }{map[string]int{"a": 1}},
+			Any1: struct{ P *int }{&seven}, Any2: [1]*edge{{S: "any"}}, Any3: &seven,
+			Err: errors.New("e"), Str: time.Duration(5),
+		},
+		struct{ P *int }{&seven}, struct{ P *int }{}, [1]*int{&seven}, [1]map[string]int{{"a": 1}},
+		struct{ S struct{ P *edge } }{}, &seven, (*int)(nil), struct{}{}, &struct{}{},
+		func() {}, make(chan int), complex(1, 2), []any{func() {}},
+		struct {
+			F func() `json:"-"`
+			N int
+		}{nil, 1},
+
+		raw, &raw, json.RawMessage(nil), json.RawMessage(`bad`), []json.RawMessage{raw, nil},
+		time.Date(2026, 12, 18, 1, 2, 3, 4, time.UTC), &time.Time{}, *big.NewInt(1 << 62), big.NewInt(-5),
+		net.IPv4(10, 0, 0, 1), net.IP(nil), time.Duration(1500), errors.New("plain error"),
+		cycle, deep, []any{cycle},
+	}
+}
+
+func TestMarshalOracle(t *testing.T) {
+	for range 2 {
+		for _, v := range marshalValues() {
+			checkMarshal(t, v)
+		}
+	}
+}
+
+// TestMarshalDecoded marshals every decode target after filling it from every
+// input, both through the pointer and as a plain value.
+func TestMarshalDecoded(t *testing.T) {
+	for _, target := range targets {
+		for _, in := range inputs {
+			ptr := target.new()
+			_ = json.Unmarshal([]byte(in), ptr)
+			checkMarshal(t, ptr)
+			checkMarshal(t, reflect.ValueOf(ptr).Elem().Interface())
+		}
+		if t.Failed() {
+			t.Fatalf("stopping at target %s", target.name)
+		}
+	}
+}
+
+// TestFloatDecimals compares float output for values built from short
+// decimals, and for the floats right next to them, which are not short.
+func TestFloatDecimals(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	batch := make([]float64, 0, 4096)
+	narrow := make([]float32, 0, 4096)
+	flush := func() {
+		want32, _ := json.Marshal(narrow)
+		got32, _ := jeson.Marshal(narrow)
+		if string(want32) != string(got32) {
+			w, g := strings.Split(string(want32), ","), strings.Split(string(got32), ",")
+			for i := range w {
+				if i >= len(g) || w[i] != g[i] {
+					t.Fatalf("float32 %v: want %s got %s", narrow[i], w[i], g[i])
+				}
+			}
+		}
+		narrow = narrow[:0]
+		want, _ := json.Marshal(batch)
+		got, _ := jeson.Marshal(batch)
+		if string(want) != string(got) {
+			w, g := strings.Split(string(want), ","), strings.Split(string(got), ",")
+			for i := range w {
+				if i >= len(g) || w[i] != g[i] {
+					t.Fatalf("float %v: want %s got %s", batch[i], w[i], g[i])
+				}
+			}
+		}
+		batch = batch[:0]
+	}
+	for range 400_000 {
+		digits := rng.IntN(17) + 1
+		n := rng.Uint64N(uint64(math.Pow10(digits)))
+		f := float64(n) / math.Pow10(rng.IntN(10))
+		if rng.IntN(2) == 0 {
+			f = -f
+		}
+		batch = append(batch, f, math.Nextafter(f, math.Inf(1)), math.Nextafter(f, math.Inf(-1)))
+		// Short decimals as float32, their neighbours, and arbitrary bits.
+		g := float32(float64(rng.Uint64N(uint64(math.Pow10(rng.IntN(9)+1)))) / math.Pow10(rng.IntN(9)))
+		narrow = append(narrow, g, -g, math.Nextafter32(g, 1e30), math.Nextafter32(g, -1e30))
+		if r := math.Float32frombits(rng.Uint32()); r == r && !math.IsInf(float64(r), 0) {
+			narrow = append(narrow, r)
+		}
+		if len(batch) >= 4000 {
+			flush()
+		}
+	}
+	flush()
+}
+
+func TestMarshalIndent(t *testing.T) {
+	for _, v := range []any{map[string]any{"a": []int{1, 2}, "b": edge{S: "<x>"}}, []any{}, nil, failM{}} {
+		want, wantErr := json.MarshalIndent(v, ">", "  ")
+		got, gotErr := jeson.MarshalIndent(v, ">", "  ")
+		if errText(wantErr) != errText(gotErr) || string(want) != string(got) {
+			t.Errorf("%T:\nwant %s (%v)\ngot  %s (%v)", v, want, wantErr, got, gotErr)
+		}
+	}
+}
+
+func TestMarshalValidStaysNative(t *testing.T) {
+	seven := 7
+	valid := []any{
+		edge{S: "a", I: 1, P: &seven, L: []string{"x"}, N: &edge{S: "n"}},
+		&nested{ID: "r", Tags: []string{"t"}, Children: []*nested{{ID: "c"}}},
+		map[string]any{"a": 1.5, "b": []any{"x", nil}},
+		methods{}, omits{}, quoted{}, directs{}, containers{B: []byte("x")},
+		time.Now(), []any{json.Number("1"), json.RawMessage(`{}`)},
+	}
+	for _, v := range valid {
+		before := jeson.EncodeFallbacks()
+		if _, err := jeson.Marshal(v); err != nil {
+			t.Fatalf("%T: %v", v, err)
+		}
+		if n := jeson.EncodeFallbacks() - before; n != 0 {
+			t.Errorf("%T: fell back to encoding/json", v)
+		}
+	}
+}
+
+// TestMarshalFallbackReport lists values encoding/json can marshal that jeson
+// still hands over to it.
+func TestMarshalFallbackReport(t *testing.T) {
+	valid, native := 0, 0
+	seen := map[string]bool{}
+	try := func(v any) {
+		out, err := json.Marshal(v)
+		if err != nil {
+			return
+		}
+		valid++
+		before := jeson.EncodeFallbacks()
+		_, _ = jeson.Marshal(v)
+		if jeson.EncodeFallbacks() == before {
+			native++
+		} else if name := fmt.Sprintf("%T/%d", v, min(len(out), 2000)/500); !seen[name] {
+			seen[name] = true
+			t.Logf("falls back: %s (%d bytes) %.90s", name, len(out), out)
+		}
+	}
+	for _, v := range marshalValues() {
+		try(v)
+	}
+	for _, target := range targets {
+		for _, in := range inputs {
+			ptr := target.new()
+			_ = json.Unmarshal([]byte(in), ptr)
+			try(ptr)
+			try(reflect.ValueOf(ptr).Elem().Interface())
+		}
+	}
+	t.Logf("%d valid values: %d native, %d fell back", valid, native, valid-native)
+}
+
+func FuzzMarshal(f *testing.F) {
+	for _, in := range inputs {
+		f.Add([]byte(in))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		for _, target := range targets {
+			ptr := target.new()
+			_ = json.Unmarshal(data, ptr)
+			checkMarshal(t, ptr)
+			checkMarshal(t, reflect.ValueOf(ptr).Elem().Interface())
+		}
+	})
+}
+
+func FuzzMarshalScalars(f *testing.F) {
+	f.Add("plain", 1.5, int64(-3))
+	f.Add("<&>\u2028\xff\x00\"\\", 1e21, int64(math.MinInt64))
+	f.Add(strings.Repeat("é", 9), 5e-324, int64(0))
+	for _, x := range []float64{62500.75, -7.707, 110.407, 0.1, 0.000001, 0.0000015, 1.000001, 999999999.999999,
+		123456789.123456, 0.3, 0.30000000000000004, 1.1, 2.675, 1e14 + 0.5, 99999999999999.9, 0.5, 4.35, 8.41, 1.005} {
+		f.Add("x", x, int64(1))
+		f.Add("x", -x, int64(1))
+	}
+	f.Fuzz(func(t *testing.T, s string, x float64, i int64) {
+		checkMarshal(t, struct {
+			S   string
+			F   float64
+			F32 float32
+			I   int64
+			Q   float64 `json:",string"`
+			M   map[string]any
+			N   json.Number
+		}{s, x, float32(x), i, x, map[string]any{s: x}, json.Number(s)})
+	})
+}
