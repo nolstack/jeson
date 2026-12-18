@@ -1,6 +1,7 @@
 package jeson
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"math"
@@ -19,6 +20,17 @@ const hexDigits = "0123456789abcdef"
 var escapeBadUTF8 = func() bool {
 	out, err := json.Marshal("\xff")
 	return err != nil || len(out) == 8
+}()
+
+// alwaysEscapeSeparators records whether this Go version's encoding/json
+// escapes U+2028 and U+2029 in a Marshaler's output even with HTML escaping
+// turned off. It also changed between releases.
+var alwaysEscapeSeparators = func() bool {
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(json.RawMessage("\"\xe2\x80\xa8\""))
+	return out.Len() > 6
 }()
 
 // plainSafe and htmlSafe mark the ASCII bytes that can be copied into a JSON
@@ -233,7 +245,7 @@ func appendCompact(dst, src []byte, html bool) ([]byte, bool) {
 			dst = append(dst, c)
 		case html && (c == '<' || c == '>' || c == '&'):
 			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
-		case html && c == 0xE2 && i+2 < len(src) && src[i+1] == 0x80 && src[i+2]&^1 == 0xA8:
+		case (html || alwaysEscapeSeparators) && c == 0xE2 && i+2 < len(src) && src[i+1] == 0x80 && src[i+2]&^1 == 0xA8:
 			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[src[i+2]&0xF])
 			i += 2
 		default:

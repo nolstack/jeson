@@ -1,6 +1,7 @@
 package jeson
 
 import (
+	"errors"
 	"math/bits"
 	"strings"
 )
@@ -9,6 +10,20 @@ const (
 	lsb = 0x0101010101010101
 	msb = 0x8080808080808080
 )
+
+// errShort is a bail caused by running out of input: what is there so far is
+// a valid beginning. A stream reader uses it to decide to wait for more data
+// instead of reporting an error. Everywhere else it is just a bail.
+var errShort = errors.New("jeson: input ends early")
+
+// fail classifies a failure at index i: past the end means the input stopped
+// early, anything else means the byte there is wrong.
+func (d *decoder) fail(i int) error {
+	if i >= len(d.s) {
+		return errShort
+	}
+	return errBail
+}
 
 // load64 reads eight bytes as a little-endian word on any architecture; the
 // compiler fuses the byte loads into a single load where it can.
@@ -78,11 +93,28 @@ func hex4(s string, i int) (rune, bool) {
 	return r, true
 }
 
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+// literal checks for word at s[i]. A cut-off word that matches as far as the
+// input goes is short rather than wrong.
+func (d *decoder) literal(i int, word string) (int, error) {
+	rest := d.s[i:]
+	if strings.HasPrefix(rest, word) {
+		return i + len(word), nil
+	}
+	if len(rest) < len(word) && strings.HasPrefix(word, rest) {
+		return i, errShort
+	}
+	return i, errBail
+}
+
 // skip validates one value starting at s[i] and returns the index after it.
 func (d *decoder) skip(i int) (int, error) {
 	s := d.s
 	if i >= len(s) {
-		return i, errBail
+		return i, errShort
 	}
 	switch c := s[i]; {
 	case c == '"':
@@ -92,17 +124,11 @@ func (d *decoder) skip(i int) (int, error) {
 	case c == '[':
 		return d.skipArray(i + 1)
 	case c == 't':
-		if strings.HasPrefix(s[i:], "true") {
-			return i + 4, nil
-		}
+		return d.literal(i, "true")
 	case c == 'f':
-		if strings.HasPrefix(s[i:], "false") {
-			return i + 5, nil
-		}
+		return d.literal(i, "false")
 	case c == 'n':
-		if strings.HasPrefix(s[i:], "null") {
-			return i + 4, nil
-		}
+		return d.literal(i, "null")
 	case c == '-' || c-'0' <= 9:
 		return d.skipNumber(i)
 	}
@@ -114,20 +140,32 @@ func (d *decoder) skipString(i int) (int, error) {
 	s := d.s
 	for {
 		i, _ = d.strEnd(i)
-		if i >= len(s) || s[i] < 0x20 {
+		if i >= len(s) {
+			return i, errShort
+		}
+		if s[i] < 0x20 {
 			return i, errBail
 		}
 		if s[i] == '"' {
 			return i + 1, nil
 		}
 		if i+1 >= len(s) {
-			return i, errBail
+			return i, errShort
 		}
 		switch s[i+1] {
 		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 			i += 2
 		case 'u':
 			if _, ok := hex4(s, i+2); !ok {
+				// Short only if every digit present so far is valid.
+				for k := i + 2; k < i+6; k++ {
+					if k >= len(s) {
+						return i, errShort
+					}
+					if !isHex(s[k]) {
+						break
+					}
+				}
 				return i, errBail
 			}
 			i += 6
@@ -143,7 +181,7 @@ func (d *decoder) skipNumber(i int) (int, error) {
 		i++
 	}
 	if i >= len(s) {
-		return i, errBail
+		return i, errShort
 	}
 	switch c := s[i]; {
 	case c == '0':
@@ -156,7 +194,7 @@ func (d *decoder) skipNumber(i int) (int, error) {
 	if i < len(s) && s[i] == '.' {
 		end := digitsEnd(s, i+1)
 		if end == i+1 {
-			return i, errBail
+			return end, d.fail(end)
 		}
 		i = end
 	}
@@ -167,7 +205,7 @@ func (d *decoder) skipNumber(i int) (int, error) {
 		}
 		end := digitsEnd(s, i)
 		if end == i {
-			return i, errBail
+			return end, d.fail(end)
 		}
 		i = end
 	}
@@ -194,7 +232,7 @@ func (d *decoder) skipObject(i int) (int, error) {
 	}
 	for {
 		if i >= len(s) || s[i] != '"' {
-			return i, errBail
+			return i, d.fail(i)
 		}
 		var err error
 		if i, err = d.skipString(i + 1); err != nil {
@@ -202,14 +240,14 @@ func (d *decoder) skipObject(i int) (int, error) {
 		}
 		i = d.ws(i)
 		if i >= len(s) || s[i] != ':' {
-			return i, errBail
+			return i, d.fail(i)
 		}
 		if i, err = d.skip(d.ws(i + 1)); err != nil {
 			return i, err
 		}
 		i = d.ws(i)
 		if i >= len(s) {
-			return i, errBail
+			return i, errShort
 		}
 		switch s[i] {
 		case ',':
@@ -241,7 +279,7 @@ func (d *decoder) skipArray(i int) (int, error) {
 		}
 		i = d.ws(i)
 		if i >= len(s) {
-			return i, errBail
+			return i, errShort
 		}
 		switch s[i] {
 		case ',':

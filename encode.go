@@ -45,6 +45,22 @@ func (e *encoder) space() *scratch {
 	return e.scratch
 }
 
+// release returns the sorting space to its pool. After a failed encode it may
+// still hold entries, which are dropped first.
+func (e *encoder) release(ok bool) {
+	s := e.scratch
+	if s == nil {
+		return
+	}
+	if !ok {
+		clear(s.keys[:cap(s.keys)])
+		clear(s.pairs[:cap(s.pairs)])
+		s.keys, s.pairs, s.order = s.keys[:0], s.pairs[:0], s.order[:0]
+	}
+	scratches.Put(s)
+	e.scratch = nil
+}
+
 // sizeHints remembers, per dynamic type, how long the last output was. Marshal
 // encodes straight into a buffer of that size and returns it, so the common
 // case has no pooled buffer and no final copy.
@@ -61,15 +77,7 @@ func Marshal(v any) ([]byte, error) {
 
 	e := encoder{html: true}
 	b, ok := e.iface(make([]byte, 0, last), v)
-	if s := e.scratch; s != nil {
-		if !ok {
-			// A failed encode can leave entries behind; drop references.
-			clear(s.keys[:cap(s.keys)])
-			clear(s.pairs[:cap(s.pairs)])
-			s.keys, s.pairs, s.order = s.keys[:0], s.pairs[:0], s.order[:0]
-		}
-		scratches.Put(s)
-	}
+	e.release(ok)
 	if !ok {
 		// Unsupported types, NaN, cycles and failing marshalers: let
 		// encoding/json produce the exact error.

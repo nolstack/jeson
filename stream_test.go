@@ -1,0 +1,339 @@
+package jeson_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+
+	"jeson"
+)
+
+type streamDecoder interface {
+	Decode(any) error
+	Token() (json.Token, error)
+	More() bool
+	Buffered() io.Reader
+	InputOffset() int64
+	UseNumber()
+	DisallowUnknownFields()
+}
+
+var (
+	_ streamDecoder = (*json.Decoder)(nil)
+	_ streamDecoder = (*jeson.Decoder)(nil)
+)
+
+// chunked hands out at most n bytes per Read and then fails with err (io.EOF
+// when err is nil).
+type chunked struct {
+	data []byte
+	n    int
+	err  error
+}
+
+func (c *chunked) Read(p []byte) (int, error) {
+	if len(c.data) == 0 {
+		if c.err != nil {
+			return 0, c.err
+		}
+		return 0, io.EOF
+	}
+	n := min(c.n, len(p), len(c.data))
+	copy(p, c.data[:n])
+	c.data = c.data[n:]
+	return n, nil
+}
+
+var errBroken = errors.New("reader broke")
+
+var readerKinds = []struct {
+	name string
+	make func(data []byte) io.Reader
+}{
+	{"whole", func(d []byte) io.Reader { return bytes.NewReader(d) }},
+	{"byte", func(d []byte) io.Reader { return &chunked{data: bytes.Clone(d), n: 1} }},
+	{"seven", func(d []byte) io.Reader { return &chunked{data: bytes.Clone(d), n: 7} }},
+	{"broken", func(d []byte) io.Reader { return &chunked{data: bytes.Clone(d), n: 5, err: errBroken} }},
+}
+
+// show renders the value a target pointer holds, without pointer addresses.
+func show(ptr any) string {
+	b, err := json.Marshal(ptr)
+	if err != nil {
+		return err.Error()
+	}
+	return string(b)
+}
+
+// detail also shows dynamic types, to tell a Number from a float64.
+func detail(ptr any) string {
+	v := reflect.ValueOf(ptr).Elem()
+	if v.Kind() == reflect.Struct {
+		return show(ptr)
+	}
+	return fmt.Sprintf("%#v", v.Interface())
+}
+
+func describeErr(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	out := fmt.Sprintf("%T %v", err, err)
+	var se *json.SyntaxError
+	if errors.As(err, &se) {
+		out += fmt.Sprintf(" @%d", se.Offset)
+	}
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) {
+		out += fmt.Sprintf(" @%d %s %s", te.Offset, te.Field, te.Value)
+	}
+	return out
+}
+
+// Each script drives a decoder and writes down everything observable.
+var streamScripts = []struct {
+	name string
+	run  func(dec streamDecoder, src io.Reader, newTarget func() any, log *strings.Builder)
+}{
+	{"decodeLoop", func(dec streamDecoder, src io.Reader, newTarget func() any, log *strings.Builder) {
+		failures := 0
+		for range 80 {
+			v := newTarget()
+			err := dec.Decode(v)
+			fmt.Fprintf(log, "%s | %s | off=%d\n", show(v), describeErr(err), dec.InputOffset())
+			if err != nil {
+				// Go round once more to see whether the error sticks.
+				if failures++; failures == 3 {
+					return
+				}
+			}
+		}
+	}},
+	{"tokens", func(dec streamDecoder, src io.Reader, newTarget func() any, log *strings.Builder) {
+		for range 200 {
+			tok, err := dec.Token()
+			fmt.Fprintf(log, "%T %v | %s | more=%v off=%d\n", tok, tok, describeErr(err), dec.More(), dec.InputOffset())
+			if err != nil {
+				return
+			}
+		}
+	}},
+	{"tokenThenDecode", func(dec streamDecoder, src io.Reader, newTarget func() any, log *strings.Builder) {
+		tok, err := dec.Token()
+		fmt.Fprintf(log, "open %v | %s\n", tok, describeErr(err))
+		for n := 0; dec.More() && n < 50; n++ {
+			v := newTarget()
+			err := dec.Decode(v)
+			fmt.Fprintf(log, "%s | %s | off=%d\n", show(v), describeErr(err), dec.InputOffset())
+			if err != nil {
+				break
+			}
+		}
+		tok, err = dec.Token()
+		fmt.Fprintf(log, "close %v | %s | off=%d\n", tok, describeErr(err), dec.InputOffset())
+		v := newTarget()
+		fmt.Fprintf(log, "after %s\n", describeErr(dec.Decode(v)))
+	}},
+	{"decodeThenTokens", func(dec streamDecoder, src io.Reader, newTarget func() any, log *strings.Builder) {
+		v := newTarget()
+		err := dec.Decode(v)
+		fmt.Fprintf(log, "%s | %s | off=%d\n", show(v), describeErr(err), dec.InputOffset())
+		for range 60 {
+			tok, err := dec.Token()
+			fmt.Fprintf(log, "%T %v | %s | off=%d\n", tok, tok, describeErr(err), dec.InputOffset())
+			if err != nil {
+				return
+			}
+		}
+	}},
+	{"buffered", func(dec streamDecoder, src io.Reader, newTarget func() any, log *strings.Builder) {
+		v := newTarget()
+		err := dec.Decode(v)
+		rest, _ := io.ReadAll(dec.Buffered())
+		// How much sits in the buffer is an implementation detail; what
+		// must agree is the rest of the stream as a whole.
+		tail, _ := io.ReadAll(src)
+		fmt.Fprintf(log, "%s | %s | off=%d | rest=%q\n", show(v), describeErr(err), dec.InputOffset(), string(rest)+string(tail))
+	}},
+	{"useNumber", func(dec streamDecoder, src io.Reader, newTarget func() any, log *strings.Builder) {
+		dec.UseNumber()
+		for range 20 {
+			v := newTarget()
+			err := dec.Decode(v)
+			fmt.Fprintf(log, "%s | %s\n", detail(v), describeErr(err))
+			if err != nil {
+				return
+			}
+		}
+	}},
+	{"disallowUnknown", func(dec streamDecoder, src io.Reader, newTarget func() any, log *strings.Builder) {
+		v := newTarget()
+		fmt.Fprintf(log, "first %s\n", describeErr(dec.Decode(v)))
+		dec.DisallowUnknownFields()
+		for range 20 {
+			v := newTarget()
+			err := dec.Decode(v)
+			fmt.Fprintf(log, "%s | %s\n", show(v), describeErr(err))
+			if err != nil {
+				return
+			}
+		}
+	}},
+}
+
+var streamTargets = []struct {
+	name string
+	new  func() any
+}{
+	{"any", func() any { return new(any) }},
+	{"edge", func() any { return new(edge) }},
+	{"ints", func() any { return new([]int) }},
+}
+
+func streamInputs() []string {
+	long := `{"s":"` + strings.Repeat("panjang ", 300) + `","i":7}`
+	many := strings.Repeat(`{"s":"a","i":1}`+"\n", 120)
+	return []string{
+		``, `  `, "\n\t ",
+		`{"s":"a"} {"s":"b"}` + "\n" + `[1,2]` + "\n" + `"x" 12 true null`,
+		`1 2 3`, `12`, `12 `, `-`, `-1`, `1.`, `1.5e`, `1e5`, `tru`, `true`, `truex`, `nul`, `nullnull`, `"str"`, `"str`, `"a\u00`, `"a\u00zz"`,
+		`[1,2`, `[1,2]`, `[1,2]]`, `{"a":1}{"a":2}`, `{"a":1}x`, `{"a":1} x {"a":2}`, `{"a":}`, `{"a" 1}`, `{,}`, `[,]`, `x`,
+		`{"s":"a"}` + "\n" + `{"s":1}` + "\n" + `{"s":"c","unknown":true}`,
+		`[{"s":"a","i":1},{"s":"b","i":2},{"s":"c","zzz":[1,{"k":null}]}]`,
+		`[[1,2],[3],[],[4,5,6]]`,
+		`{"k":[1,2,{"x":null}],"s":"v","n":{"s":"in"}}`,
+		`[1,"a",null,true,{"k":[]},1.5e3]  ` + `{"s":"tail"}`,
+		long, long + long, many, many + `{"s":`,
+		strings.Repeat(`[`, 600) + strings.Repeat(`]`, 600) + ` 1`,
+		`{"s":"a"}` + strings.Repeat(" ", 700) + `{"s":"b"}`,
+		"\xef\xbb\xbf{}", `{"s":"bad ` + "\xff" + `"}`,
+	}
+}
+
+func runStream(t testing.TB, input string) {
+	for _, target := range streamTargets {
+		for _, kind := range readerKinds {
+			for _, script := range streamScripts {
+				var want, got strings.Builder
+				stdSrc, ownSrc := kind.make([]byte(input)), kind.make([]byte(input))
+				script.run(json.NewDecoder(stdSrc), stdSrc, target.new, &want)
+				script.run(jeson.NewDecoder(ownSrc), ownSrc, target.new, &got)
+				if want.String() != got.String() {
+					t.Errorf("%s/%s/%s on %.80q:\n--- std\n%.1500s--- jeson\n%.1500s", script.name, kind.name, target.name, input, want.String(), got.String())
+					return
+				}
+			}
+		}
+	}
+}
+
+func TestDecoderOracle(t *testing.T) {
+	for _, in := range streamInputs() {
+		runStream(t, in)
+	}
+	for _, in := range inputs {
+		runStream(t, in)
+	}
+}
+
+func TestDecoderStaysNative(t *testing.T) {
+	stream := strings.Repeat(`{"s":"a","i":1,"l":["x","y"]}`+"\n", 50) + `12 "s" [1,2] true`
+	before := jeson.Fallbacks()
+	dec := jeson.NewDecoder(&chunked{data: []byte(stream), n: 13})
+	n := 0
+	for {
+		var v any
+		if err := dec.Decode(&v); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+	if n != 54 {
+		t.Fatalf("decoded %d values, want 54", n)
+	}
+	if d := jeson.Fallbacks() - before; d != 0 {
+		t.Errorf("%d values fell back to encoding/json", d)
+	}
+}
+
+type failingWriter struct{ after int }
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	if w.after--; w.after < 0 {
+		return 0, errBroken
+	}
+	return len(p), nil
+}
+
+type streamEncoder interface {
+	Encode(any) error
+	SetIndent(prefix, indent string)
+	SetEscapeHTML(bool)
+}
+
+func TestEncoderOracle(t *testing.T) {
+	configs := []struct {
+		name  string
+		setup func(streamEncoder)
+	}{
+		{"default", func(streamEncoder) {}},
+		{"noHTML", func(e streamEncoder) { e.SetEscapeHTML(false) }},
+		{"indent", func(e streamEncoder) { e.SetIndent(">", "\t") }},
+		{"indentNoHTML", func(e streamEncoder) { e.SetIndent("", "  "); e.SetEscapeHTML(false) }},
+	}
+	run := func(enc streamEncoder, log *strings.Builder) {
+		for _, v := range marshalValues() {
+			fmt.Fprintf(log, "%s\n", describeErr(enc.Encode(v)))
+		}
+	}
+	for _, c := range configs {
+		var wantOut, gotOut bytes.Buffer
+		var wantLog, gotLog strings.Builder
+		std, own := json.NewEncoder(&wantOut), jeson.NewEncoder(&gotOut)
+		c.setup(std)
+		c.setup(own)
+		run(std, &wantLog)
+		run(own, &gotLog)
+		if wantLog.String() != gotLog.String() {
+			t.Errorf("%s: error transcripts differ", c.name)
+		}
+		if !bytes.Equal(wantOut.Bytes(), gotOut.Bytes()) {
+			w, g := strings.Split(wantOut.String(), "\n"), strings.Split(gotOut.String(), "\n")
+			for i := range w {
+				if i >= len(g) || w[i] != g[i] {
+					t.Errorf("%s: output line %d:\nwant %.300s\ngot  %.300s", c.name, i, w[i], g[min(i, len(g)-1)])
+					break
+				}
+			}
+		}
+	}
+
+	// A write error is returned by every later call.
+	var wantLog, gotLog strings.Builder
+	std, own := json.NewEncoder(&failingWriter{after: 2}), jeson.NewEncoder(&failingWriter{after: 2})
+	for range 5 {
+		fmt.Fprintf(&wantLog, "%s\n", describeErr(std.Encode(map[string]int{"a": 1})))
+		fmt.Fprintf(&gotLog, "%s\n", describeErr(own.Encode(map[string]int{"a": 1})))
+	}
+	if wantLog.String() != gotLog.String() {
+		t.Errorf("write errors:\nwant %s\ngot  %s", wantLog.String(), gotLog.String())
+	}
+}
+
+func FuzzDecoder(f *testing.F) {
+	for _, in := range streamInputs() {
+		if len(in) < 400 {
+			f.Add([]byte(in))
+		}
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		runStream(t, string(data))
+	})
+}
