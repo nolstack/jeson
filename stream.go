@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"strings"
 	"sync"
 	"unsafe"
 )
@@ -104,6 +105,19 @@ func (dec *Decoder) Decode(v any) error {
 	for {
 		d := decoder{s: unsafe.String(unsafe.SliceData(dec.buf), len(dec.buf))}
 		start := d.ws(dec.scanp)
+
+		// Decode straight from the buffer. If that works and the value is
+		// known to be complete, it was read once. If it does not, the
+		// scan below finds out whether the value is cut off, malformed,
+		// or just not something the fast path handles.
+		if start < len(dec.buf) {
+			if end, ok := decodeAt(dec.buf, start, v); ok &&
+				(end < len(dec.buf) || dec.rerr == io.EOF || !needsLookahead(dec.buf[start])) {
+				dec.scanp = end
+				return nil
+			}
+		}
+
 		end, err := d.skip(start)
 		switch {
 		case err == nil && (end < len(dec.buf) || dec.rerr == io.EOF || !needsLookahead(dec.buf[start])):
@@ -125,6 +139,20 @@ func (dec *Decoder) Decode(v any) error {
 	}
 }
 
+// decodeAt decodes the value starting at data[start] into v and returns the
+// index after it. It reports false for anything the decoder does not handle
+// itself, in which case v may have been partly written.
+func decodeAt(data []byte, start int, v any) (int, bool) {
+	e := (*eface)(unsafe.Pointer(&v))
+	root := lookup(e.typ, v)
+	if root == nil || e.data == nil {
+		return 0, false
+	}
+	d := decoder{s: unsafe.String(unsafe.SliceData(data), len(data))}
+	end, err := d.value(root, e.data, start)
+	return end, err == nil
+}
+
 // needsLookahead reports whether a top-level value starting with c is only
 // known to be complete once the byte after it, or a clean end of input, has
 // been seen. That always holds for numbers. Objects and arrays end at their
@@ -141,7 +169,23 @@ func needsLookahead(c byte) bool {
 
 // stdStream records two stream behaviors of this Go version's encoding/json
 // that changed between releases, probed once at startup.
-var stdStream = func() (t struct{ eagerScalars, spaceInOffset bool }) {
+var stdStream = func() (t struct{ eagerScalars, spaceInOffset, tokenOffsetInStream bool }) {
+	// Does a type error from Token carry a stream position? Then it moves
+	// with the bytes in front of the value.
+	tokenOffset := func(in string) int64 {
+		dec := json.NewDecoder(bytes.NewReader([]byte(in)))
+		for {
+			_, err := dec.Token()
+			if te, ok := err.(*json.UnmarshalTypeError); ok {
+				return te.Offset
+			}
+			if err != nil {
+				return 0
+			}
+		}
+	}
+	t.tokenOffsetInStream = tokenOffset(`[10,1e999]`) > tokenOffset(`[0,1e999]`)
+
 	// Is a top-level string returned before the byte after it is read?
 	var v any
 	early := json.NewDecoder(io.MultiReader(bytes.NewReader([]byte(`"s"`)), replay{errShort}))
@@ -168,10 +212,27 @@ func (dec *Decoder) refill() {
 		dec.buf = dec.buf[:n]
 		dec.scanp = 0
 	}
-	// Large enough that a typical request body arrives in one read and is
-	// scanned once.
+	// Large enough that a typical request body arrives in one read.
 	const minRead = 4096
-	if cap(dec.buf)-len(dec.buf) < minRead {
+	want, exact := minRead, false
+	switch r := dec.r.(type) {
+	case *bytes.Reader:
+		want, exact = r.Len(), true
+	case *strings.Reader:
+		want, exact = r.Len(), true
+	case *bytes.Buffer:
+		want, exact = r.Len(), true
+	}
+	if exact {
+		// An in-memory reader says how much is left: take exactly that, or
+		// make a one-byte read to see its end of input.
+		want = max(want, 1)
+		if cap(dec.buf)-len(dec.buf) < want {
+			grown := make([]byte, len(dec.buf), len(dec.buf)+want)
+			copy(grown, dec.buf)
+			dec.buf = grown
+		}
+	} else if cap(dec.buf)-len(dec.buf) < minRead {
 		grown := make([]byte, len(dec.buf), 2*cap(dec.buf)+minRead)
 		copy(grown, dec.buf)
 		dec.buf = grown
@@ -210,6 +271,12 @@ func (dec *Decoder) More() bool { return dec.handover().More() }
 // input stream, Token returns nil, io.EOF.
 func (dec *Decoder) Token() (Token, error) {
 	tok, err := dec.handover().Token()
+	// Where Token reports type errors by stream position, shift those too.
+	if te, ok := err.(*json.UnmarshalTypeError); ok && dec.base != 0 && stdStream.tokenOffsetInStream {
+		shifted := *te
+		shifted.Offset += dec.base
+		return tok, &shifted
+	}
 	return tok, dec.rebase(err)
 }
 

@@ -70,6 +70,15 @@ func show(ptr any) string {
 	return string(b)
 }
 
+// shown is show for a successful decode. After an error the target's contents
+// are unspecified in jeson, so they are left out of the comparison.
+func shown(ptr any, err error) string {
+	if err != nil {
+		return "-"
+	}
+	return show(ptr)
+}
+
 // detail also shows dynamic types, to tell a Number from a float64.
 func detail(ptr any) string {
 	v := reflect.ValueOf(ptr).Elem()
@@ -105,7 +114,7 @@ var streamScripts = []struct {
 		for range 80 {
 			v := newTarget()
 			err := dec.Decode(v)
-			fmt.Fprintf(log, "%s | %s | off=%d\n", show(v), describeErr(err), dec.InputOffset())
+			fmt.Fprintf(log, "%s | %s | off=%d\n", shown(v, err), describeErr(err), dec.InputOffset())
 			if err != nil {
 				// Go round once more to see whether the error sticks.
 				if failures++; failures == 3 {
@@ -129,7 +138,7 @@ var streamScripts = []struct {
 		for n := 0; dec.More() && n < 50; n++ {
 			v := newTarget()
 			err := dec.Decode(v)
-			fmt.Fprintf(log, "%s | %s | off=%d\n", show(v), describeErr(err), dec.InputOffset())
+			fmt.Fprintf(log, "%s | %s | off=%d\n", shown(v, err), describeErr(err), dec.InputOffset())
 			if err != nil {
 				break
 			}
@@ -142,7 +151,7 @@ var streamScripts = []struct {
 	{"decodeThenTokens", func(dec streamDecoder, src io.Reader, newTarget func() any, log *strings.Builder) {
 		v := newTarget()
 		err := dec.Decode(v)
-		fmt.Fprintf(log, "%s | %s | off=%d\n", show(v), describeErr(err), dec.InputOffset())
+		fmt.Fprintf(log, "%s | %s | off=%d\n", shown(v, err), describeErr(err), dec.InputOffset())
 		for range 60 {
 			tok, err := dec.Token()
 			fmt.Fprintf(log, "%T %v | %s | off=%d\n", tok, tok, describeErr(err), dec.InputOffset())
@@ -158,7 +167,7 @@ var streamScripts = []struct {
 		// How much sits in the buffer is an implementation detail; what
 		// must agree is the rest of the stream as a whole.
 		tail, _ := io.ReadAll(src)
-		fmt.Fprintf(log, "%s | %s | off=%d | rest=%q\n", show(v), describeErr(err), dec.InputOffset(), string(rest)+string(tail))
+		fmt.Fprintf(log, "%s | %s | off=%d | rest=%q\n", shown(v, err), describeErr(err), dec.InputOffset(), string(rest)+string(tail))
 	}},
 	{"useNumber", func(dec streamDecoder, src io.Reader, newTarget func() any, log *strings.Builder) {
 		dec.UseNumber()
@@ -178,7 +187,7 @@ var streamScripts = []struct {
 		for range 20 {
 			v := newTarget()
 			err := dec.Decode(v)
-			fmt.Fprintf(log, "%s | %s\n", show(v), describeErr(err))
+			fmt.Fprintf(log, "%s | %s\n", shown(v, err), describeErr(err))
 			if err != nil {
 				return
 			}

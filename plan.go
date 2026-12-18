@@ -68,6 +68,7 @@ type node struct {
 	// Learned from previous inputs; advisory only.
 	shapes   atomic.Pointer[[]*shape]
 	relearns atomic.Int32
+	hot      atomic.Int32 // index of the shape that matched last
 	hint     atomic.Int32
 }
 
@@ -98,8 +99,9 @@ func (f *field) addr(p unsafe.Pointer) (unsafe.Pointer, bool) {
 // shape is the exact byte layout of an object seen earlier: the bytes between
 // consecutive values, and which field each value belongs to.
 type shape struct {
-	entries []shapeEntry
-	tail    string
+	entries   []shapeEntry
+	tail      string
+	plainTail bool // tail is just "}"
 }
 
 type shapeEntry struct {
@@ -176,6 +178,17 @@ var (
 // lookup returns the decode plan for the pointer type behind typ, or nil when
 // v is not a pointer.
 func lookup(typ unsafe.Pointer, v any) *node {
+	if n, ok := recent.get(typ); ok {
+		return n
+	}
+	n := lookupSlow(typ, v)
+	recent.put(typ, n)
+	return n
+}
+
+var recent typeCache[node]
+
+func lookupSlow(typ unsafe.Pointer, v any) *node {
 	if m := plans.Load(); m != nil {
 		if n, ok := (*m)[typ]; ok {
 			return n

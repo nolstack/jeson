@@ -28,6 +28,11 @@ type decoder struct {
 	s      string
 	depth  int
 	arrays [4]int // last []any length seen per depth, as a capacity guess
+
+	// scratch is where escaped strings are unescaped, from the second one in
+	// an input on; see unescape.
+	scratch []byte
+	escaped bool
 }
 
 // value decodes the JSON value starting at s[i] into p. i must already be past
@@ -456,23 +461,42 @@ func toValidUTF8(s string) string {
 // unescape decodes a string that starts at start and has its first escape or
 // control byte at j.
 func (d *decoder) unescape(start, j int) (string, int, error) {
-	s := d.s
-	end, err := d.skipString(j)
-	if err != nil {
-		return "", end, err
+	// The first escaped string of an input is measured and then written
+	// into a buffer of exactly its size: two scans, one allocation. If more
+	// follow, a scratch buffer pays for itself: one scan each, validating on
+	// the way, then a copy of the right size.
+	if !d.escaped {
+		d.escaped = true
+		return d.unescapeExact(start, j)
 	}
-	// Unescaping never grows a string, so the raw length bounds the result.
-	buf := make([]byte, 0, end-1-start)
-	buf = append(buf, s[start:j]...)
-	for j < end-1 {
-		if s[j] != '\\' {
+	s := d.s
+	if d.scratch == nil {
+		d.scratch = make([]byte, 0, 256)
+	}
+	buf := append(d.scratch[:0], s[start:j]...)
+	for {
+		if j >= len(s) {
+			return "", j, errShort
+		}
+		c := s[j]
+		if c == '"' {
+			break
+		}
+		if c < 0x20 {
+			return "", j, errBail
+		}
+		if c != '\\' {
 			k, _ := d.strEnd(j)
 			buf = append(buf, s[j:k]...)
 			j = k
 			continue
 		}
-		j++
+		if j++; j >= len(s) {
+			return "", j, errShort
+		}
 		switch s[j] {
+		case '"', '\\', '/':
+			buf = append(buf, s[j])
 		case 'b':
 			buf = append(buf, '\b')
 		case 'f':
@@ -484,7 +508,10 @@ func (d *decoder) unescape(start, j int) (string, int, error) {
 		case 't':
 			buf = append(buf, '\t')
 		case 'u':
-			r, _ := hex4(s, j+1)
+			r, ok := hex4(s, j+1)
+			if !ok {
+				return "", j, errBail
+			}
 			j += 5
 			if utf16.IsSurrogate(r) {
 				low, ok := rune(0), false
@@ -501,17 +528,16 @@ func (d *decoder) unescape(start, j int) (string, int, error) {
 			buf = utf8.AppendRune(buf, r)
 			continue
 		default:
-			buf = append(buf, s[j])
+			return "", j, errBail
 		}
 		j++
 	}
+	d.scratch = buf
 
-	// buf is not written again, so it can back the string directly.
-	out := unsafe.String(unsafe.SliceData(buf), len(buf))
-	if !utf8.ValidString(out) {
-		out = toValidUTF8(out)
+	if !utf8.Valid(buf) {
+		return toValidUTF8(unsafe.String(unsafe.SliceData(buf), len(buf))), j + 1, nil
 	}
-	return out, end, nil
+	return string(buf), j + 1, nil
 }
 
 // digits reads an unsigned decimal integer, rejecting leading zeros, fractions,

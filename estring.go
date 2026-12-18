@@ -123,6 +123,16 @@ func appendStringTail(dst []byte, s string, html bool) []byte {
 				return appendEscaped(dst[:off+i], s, i, html)
 			}
 			binary.LittleEndian.PutUint64(out[n-8:], w)
+		} else if n >= 4 {
+			// Four to seven bytes: two overlapping half words.
+			lo := uint32(s[0]) | uint32(s[1])<<8 | uint32(s[2])<<16 | uint32(s[3])<<24
+			t := s[n-4:]
+			hi := uint32(t[0]) | uint32(t[1])<<8 | uint32(t[2])<<16 | uint32(t[3])<<24
+			if dirtyMask(uint64(lo)|uint64(hi)<<32, html) != 0 {
+				return appendEscaped(dst[:off], s, 0, html)
+			}
+			binary.LittleEndian.PutUint32(out, lo)
+			binary.LittleEndian.PutUint32(out[n-4:], hi)
 		} else {
 			safe := &plainSafe
 			if html {
@@ -217,7 +227,7 @@ func appendEscaped(dst []byte, s string, from int, html bool) []byte {
 
 // appendCompact appends src, which must be one valid JSON value, without
 // insignificant whitespace. It reports false if src is not valid JSON.
-func appendCompact(dst, src []byte, html bool) ([]byte, bool) {
+func appendCompact(dst, src []byte, html, separators bool) ([]byte, bool) {
 	d := decoder{s: unsafe.String(unsafe.SliceData(src), len(src))}
 	end, err := d.skip(d.ws(0))
 	if err != nil || d.ws(end) != len(src) {
@@ -245,7 +255,7 @@ func appendCompact(dst, src []byte, html bool) ([]byte, bool) {
 			dst = append(dst, c)
 		case html && (c == '<' || c == '>' || c == '&'):
 			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
-		case (html || alwaysEscapeSeparators) && c == 0xE2 && i+2 < len(src) && src[i+1] == 0x80 && src[i+2]&^1 == 0xA8:
+		case separators && c == 0xE2 && i+2 < len(src) && src[i+1] == 0x80 && src[i+2]&^1 == 0xA8:
 			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[src[i+2]&0xF])
 			i += 2
 		default:

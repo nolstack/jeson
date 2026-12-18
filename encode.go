@@ -3,7 +3,6 @@ package jeson
 import (
 	"encoding"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"math/bits"
 	"reflect"
@@ -119,6 +118,22 @@ func (e *encoder) iface(b []byte, v any) ([]byte, bool) {
 		return e.listAny(b, *(*[]any)(ef.data))
 	}
 	n := elookup(ef.typ, v)
+	if n.methods {
+		// A value in an interface is not addressable, so only methods in
+		// its own method set apply, and v already has those.
+		switch {
+		case n.valM:
+			if n.kind == ePtr && ef.data == nil {
+				return append(b, "null"...), true
+			}
+			return e.marshalJSON(b, v.(json.Marshaler))
+		case n.valTM:
+			if n.kind == ePtr && ef.data == nil {
+				return append(b, "null"...), true
+			}
+			return e.marshalText(b, v.(encoding.TextMarshaler))
+		}
+	}
 	if !n.direct {
 		return e.value(b, n, ef.data, false, false)
 	}
@@ -208,9 +223,9 @@ func (e *encoder) value(b []byte, n *enode, p unsafe.Pointer, addr, quoted bool)
 	case eBool:
 		b = appendBool(b, *(*bool)(p))
 	case eInt:
-		b = strconv.AppendInt(b, readInt(p, n.size), 10)
+		b = appendInt(b, readInt(p, n.size))
 	case eUint:
-		b = strconv.AppendUint(b, readUint(p, n.size), 10)
+		b = appendUint(b, readUint(p, n.size))
 	case eFloat64:
 		var ok bool
 		if b, ok = appendFloat(b, *(*float64)(p), 64); !ok {
@@ -304,7 +319,7 @@ func (e *encoder) marshalJSON(b []byte, m json.Marshaler) ([]byte, bool) {
 	if err != nil {
 		return b, false
 	}
-	return appendCompact(b, out, e.html)
+	return appendCompact(b, out, e.html, e.html || alwaysEscapeSeparators)
 }
 
 func (e *encoder) marshalText(b []byte, m encoding.TextMarshaler) ([]byte, bool) {
@@ -363,18 +378,18 @@ func (e *encoder) list(b []byte, n *enode, data unsafe.Pointer, length int, addr
 		switch elem.kind {
 		case eString:
 			for _, s := range unsafe.Slice((*string)(data), length) {
-				b = append(b, ',')
-				b = appendString(b, s, e.html)
+				b = append(b, ',', '"')
+				b = appendStringTail(b, s, e.html)
 			}
 		case eInt:
 			for k := range length {
 				b = append(b, ',')
-				b = strconv.AppendInt(b, readInt(unsafe.Add(data, uintptr(k)*size), elem.size), 10)
+				b = appendInt(b, readInt(unsafe.Add(data, uintptr(k)*size), elem.size))
 			}
 		case eUint:
 			for k := range length {
 				b = append(b, ',')
-				b = strconv.AppendUint(b, readUint(unsafe.Add(data, uintptr(k)*size), elem.size), 10)
+				b = appendUint(b, readUint(unsafe.Add(data, uintptr(k)*size), elem.size))
 			}
 		case eBool:
 			for _, v := range unsafe.Slice((*bool)(data), length) {
@@ -394,6 +409,24 @@ func (e *encoder) list(b []byte, n *enode, data unsafe.Pointer, length int, addr
 			for k := range length {
 				b = append(b, ',')
 				if b, ok = e.structure(b, elem, unsafe.Add(data, uintptr(k)*size), addr); !ok {
+					return b, false
+				}
+			}
+		case ePtr:
+			// Pointers to plain structs, a common element type.
+			target := elem.elem
+			if target.kind != eStruct || target.methods {
+				open = -1
+				break
+			}
+			var ok bool
+			for _, ptr := range unsafe.Slice((*unsafe.Pointer)(data), length) {
+				if ptr == nil {
+					b = append(b, ",null"...)
+					continue
+				}
+				b = append(b, ',')
+				if b, ok = e.structure(b, target, ptr, true); !ok {
 					return b, false
 				}
 			}
@@ -433,21 +466,29 @@ func (e *encoder) structure(b []byte, n *enode, p unsafe.Pointer, addr bool) ([]
 	// Every key is written with a leading comma; the first one is turned into
 	// the opening brace afterwards.
 	open := len(b)
+	hot := n.hot
 fields:
-	for i := range n.fields {
+	for i := range hot {
+		// h is the compact copy of what the loop needs; the full field is
+		// only consulted for the less common cases.
+		h := &hot[i]
 		f := &n.fields[i]
-		fp, faddr := p, addr
-		if f.hops != nil {
-			for h := range f.hops {
-				fp = *(*unsafe.Pointer)(unsafe.Add(fp, f.hops[h].offset))
-				if fp == nil {
-					continue fields
+		var fp unsafe.Pointer
+		faddr := addr
+		if !h.slow {
+			fp = unsafe.Add(p, uintptr(h.offset))
+		} else {
+			fp = p
+			if f.hops != nil {
+				for k := range f.hops {
+					fp = *(*unsafe.Pointer)(unsafe.Add(fp, f.hops[k].offset))
+					if fp == nil {
+						continue fields
+					}
 				}
+				faddr = true
 			}
-			faddr = true
-		}
-		fp = unsafe.Add(fp, f.offset)
-		if f.conditional {
+			fp = unsafe.Add(fp, f.offset)
 			if f.omitEmpty && isEmpty(f, fp) {
 				continue
 			}
@@ -455,26 +496,33 @@ fields:
 				continue
 			}
 		}
-		if kw := &f.words[variant]; kw.n != 0 && cap(b)-len(b) >= 16 {
-			// Two word stores; the bytes past the key get overwritten.
-			at := len(b)
+		if at := len(b); h.klen[variant] != 0 && cap(b)-at >= 16 {
+			// One fixed 16-byte copy; what lies past the key is overwritten.
 			b = b[:at+16]
-			binary.LittleEndian.PutUint64(b[at:], kw.lo)
-			binary.LittleEndian.PutUint64(b[at+8:], kw.hi)
-			b = b[:at+kw.n]
+			*(*[16]byte)(b[at:]) = h.key[variant]
+			b = b[:at+int(h.klen[variant])]
 		} else if html {
 			b = append(b, f.keyHTML...)
 		} else {
 			b = append(b, f.key...)
 		}
-		switch f.fast {
+		switch h.fast {
 		case eString:
 			// The key already ends with the opening quote.
 			b = appendStringTail(b, *(*string)(fp), html)
 		case eInt:
-			b = strconv.AppendInt(b, readInt(fp, f.size), 10)
+			// Single digits, the commonest small values, skip the call.
+			if v := readInt(fp, h.size); uint64(v) < 10 {
+				b = append(b, byte('0'+v))
+			} else {
+				b = appendInt(b, v)
+			}
 		case eUint:
-			b = strconv.AppendUint(b, readUint(fp, f.size), 10)
+			if v := readUint(fp, h.size); v < 10 {
+				b = append(b, byte('0'+v))
+			} else {
+				b = appendUint(b, v)
+			}
 		case eBool:
 			b = appendBool(b, *(*bool)(fp))
 		case eFloat64:
@@ -485,6 +533,16 @@ fields:
 		case eStruct:
 			var ok bool
 			if b, ok = e.structure(b, f.node, fp, faddr); !ok {
+				return b, false
+			}
+		case ePtrStruct:
+			ptr := *(*unsafe.Pointer)(fp)
+			if ptr == nil {
+				b = append(b, "null"...)
+				continue
+			}
+			var ok bool
+			if b, ok = e.structure(b, f.node.elem, ptr, true); !ok {
 				return b, false
 			}
 		case eSlice:

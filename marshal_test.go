@@ -165,7 +165,7 @@ func marshalValues() []any {
 		Any: ptrM{16}, M: mapM{"a": 1}, Bs: []byteM{1, 2},
 	}
 	return []any{
-		nil, true, false, 0, -1, math.MinInt64, uint64(math.MaxUint64), int8(-128), uint8(255), uintptr(9),
+		nil, true, false, 0, -1, int64(math.MinInt64), uint64(math.MaxUint64), int8(-128), uint8(255), uintptr(9),
 		0.0, math.Copysign(0, -1), 1.0, -1.5, 0.1, 1e20, 1e21, 1e22, 1e-6, 1e-7, 123456789.123, 5e-324,
 		math.MaxFloat64, 1e15, 999999999999999.0, 1e15 + 0.5, 4503599627370497.5, float64(1 << 53),
 		float32(0.1), float32(1e21), float32(1e20), float32(1e-7), float32(1e-6), float32(16777216), float32(3.4e38),

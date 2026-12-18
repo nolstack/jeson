@@ -25,31 +25,27 @@ func (d *decoder) object(n *node, p unsafe.Pointer, i int) (int, error) {
 	// is one memory compare covering separator, key, colon and whitespace.
 	var sh *shape
 	if list := n.shapes.Load(); list != nil {
-		for _, c := range *list {
-			if strings.HasPrefix(s[i:], c.entries[0].pre) {
-				sh = c
-				break
+		// The layout that matched last time is tried first.
+		shapes := *list
+		hot := int(n.hot.Load())
+		if hot < len(shapes) && shapes[hot].entries[0].at(s, i) {
+			sh = shapes[hot]
+		} else {
+			for idx, c := range shapes {
+				if idx != hot && c.entries[0].at(s, i) {
+					sh = c
+					n.hot.Store(int32(idx))
+					break
+				}
 			}
 		}
 	}
 	k := 0
 	if sh != nil {
 		entries := sh.entries
-		for k < len(entries) {
-			e := &entries[k]
-			var hit bool
-			if e.short && i+16 <= len(s) {
-				hit = (load64(s, i)^e.lo)&e.mlo|(load64(s, i+8)^e.hi)&e.mhi == 0
-			} else {
-				hit = strings.HasPrefix(s[i:], e.pre)
-			}
-			if !hit {
-				j := resync(entries, k, s[i:])
-				if j < 0 {
-					break
-				}
-				k, e = j, &entries[j]
-			}
+		// Picking the layout already matched its first entry.
+		e := &entries[0]
+		for {
 			i += len(e.pre)
 			if i < len(s) && s[i] <= ' ' {
 				i = d.ws(i)
@@ -63,14 +59,50 @@ func (d *decoder) object(n *node, p unsafe.Pointer, i int) (int, error) {
 			if err != nil {
 				return i, err
 			}
-			k++
+			if k++; k == len(entries) {
+				break
+			}
+
+			e = &entries[k]
+			var hit bool
+			if e.short && i+16 <= len(s) {
+				hit = (load64(s, i)^e.lo)&e.mlo|(load64(s, i+8)^e.hi)&e.mhi == 0
+			} else {
+				hit = strings.HasPrefix(s[i:], e.pre)
+			}
+			if !hit {
+				// Most misses are an object that leaves out its last
+				// keys and simply ends here.
+				if sh.plainTail && i < len(s) && s[i] == '}' {
+					d.depth--
+					return i + 1, nil
+				}
+				j := resync(entries, k, s, i)
+				if j < 0 {
+					break
+				}
+				k, e = j, &entries[j]
+			}
 		}
-		if strings.HasPrefix(s[i:], sh.tail) {
+		if sh.plainTail {
+			if i < len(s) && s[i] == '}' {
+				d.depth--
+				return i + 1, nil
+			}
+		} else if strings.HasPrefix(s[i:], sh.tail) {
 			d.depth--
 			return i + len(sh.tail), nil
 		}
 	}
 	return d.objectSlow(n, p, sh, k, i)
+}
+
+// at reports whether the input continues with this entry's bytes at i.
+func (e *shapeEntry) at(s string, i int) bool {
+	if e.short && i+16 <= len(s) {
+		return (load64(s, i)^e.lo)&e.mlo|(load64(s, i+8)^e.hi)&e.mhi == 0
+	}
+	return strings.HasPrefix(s[i:], e.pre)
 }
 
 // mayLearn rations layout recording: freely at first, then once every 32
@@ -83,12 +115,12 @@ func (n *node) mayLearn() bool {
 // resync finds a later entry matching rest, for objects that omit optional
 // keys. Entries after the first begin with a comma, so they are only valid
 // once a value has been consumed.
-func resync(entries []shapeEntry, k int, rest string) int {
+func resync(entries []shapeEntry, k int, s string, i int) int {
 	if k == 0 {
 		return -1
 	}
 	for j := k + 1; j < len(entries) && j <= k+resyncWindow; j++ {
-		if strings.HasPrefix(rest, entries[j].pre) {
+		if entries[j].at(s, i) {
 			return j
 		}
 	}
@@ -118,7 +150,8 @@ func (d *decoder) objectSlow(n *node, p unsafe.Pointer, sh *shape, k, i int) (in
 		}
 		if s[i] == '}' {
 			if learn && len(rec) > 0 {
-				n.remember(sh, &shape{entries: rec, tail: strings.Clone(s[gap : i+1])})
+				tail := strings.Clone(s[gap : i+1])
+				n.remember(sh, &shape{entries: rec, tail: tail, plainTail: tail == "}"})
 			}
 			d.depth--
 			return i + 1, nil

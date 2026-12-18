@@ -2,7 +2,6 @@ package jeson
 
 import (
 	"encoding"
-	"encoding/binary"
 	"encoding/json"
 	"maps"
 	"reflect"
@@ -31,6 +30,10 @@ const (
 	eAny
 	eIface
 	eUnsupported
+
+	// ePtrStruct is only a field shortcut: a pointer to a struct that has
+	// no marshaling methods.
+	ePtrStruct
 )
 
 // enode describes how to encode one Go type.
@@ -53,6 +56,7 @@ type enode struct {
 	length   int
 	keyKind  keyKind
 	fields   []efield
+	hot      []hotField // parallel to fields
 }
 
 type efield struct {
@@ -65,14 +69,19 @@ type efield struct {
 	quoted    bool
 	omitEmpty bool
 	isZero    func(reflect.Value) bool
+}
 
-	// words holds key and keyHTML packed into two machine words each, for
-	// keys of at most 16 bytes; n is zero for longer ones.
-	words [2]keyWords
-
-	conditional bool  // omitEmpty or isZero is set
-	fast        ekind // scalar kind written inline, or zero
-	size        uint8
+// hotField is what the struct loop reads for every field, kept small so a
+// whole struct's worth stays close together in memory.
+type hotField struct {
+	// key holds the plain and the HTML-escaped key when both fit in 16
+	// bytes; klen is their length, or zero when the full field is needed.
+	key    [2][16]byte
+	klen   [2]uint8
+	fast   ekind  // kind written inline by the loop, or zero
+	size   uint8  // integer size for fast integer kinds
+	slow   bool   // embedded pointers, omitempty or omitzero apply
+	offset uint32 // field offset, valid when no embedded pointer is involved
 }
 
 var (
@@ -87,6 +96,17 @@ var (
 // elookup returns the encode plan for the dynamic type of v, which must not be
 // a nil interface. typ is that type's descriptor pointer.
 func elookup(typ unsafe.Pointer, v any) *enode {
+	if n, ok := erecent.get(typ); ok {
+		return n
+	}
+	n := elookupSlow(typ, v)
+	erecent.put(typ, n)
+	return n
+}
+
+var erecent typeCache[enode]
+
+func elookupSlow(typ unsafe.Pointer, v any) *enode {
 	if m := eplans.Load(); m != nil {
 		if n, ok := (*m)[typ]; ok {
 			return n
@@ -207,38 +227,42 @@ func ecompileStruct(t reflect.Type, n *enode) {
 		if c.omitZero && omitZeroSupported {
 			f.isZero = zeroTest(c.typ)
 		}
-		f.conditional = f.omitEmpty || f.isZero != nil
+		h := hotField{
+			slow:   f.hops != nil || f.omitEmpty || f.isZero != nil,
+			offset: uint32(c.offset),
+		}
 		// Plain scalars are written inline by the struct loop.
 		if !f.node.methods && !f.quoted {
 			switch f.node.kind {
 			case eString, eInt, eUint, eBool, eFloat64, eStruct, eSlice:
-				f.fast, f.size = f.node.kind, f.node.size
+				h.fast, h.size = f.node.kind, f.node.size
 			}
-			if f.fast == eString {
+			// Decided from the type: in a recursive type the pointer's
+			// node is not filled in yet at this point.
+			if c.typ.Kind() == reflect.Pointer && c.typ.Elem().Kind() == reflect.Struct && !marshals(c.typ.Elem()) {
+				h.fast = ePtrStruct
+			}
+			if h.fast == eString {
 				// Fold the value's opening quote into the key.
 				f.key += `"`
 				f.keyHTML += `"`
 			}
 		}
-		f.words = [2]keyWords{packKey(f.key), packKey(f.keyHTML)}
-		if len(f.key) > 16 || len(f.keyHTML) > 16 {
-			f.words[0].n, f.words[1].n = 0, 0
+		if len(f.key) <= 16 && len(f.keyHTML) <= 16 {
+			copy(h.key[0][:], f.key)
+			copy(h.key[1][:], f.keyHTML)
+			h.klen = [2]uint8{uint8(len(f.key)), uint8(len(f.keyHTML))}
 		}
 		n.fields = append(n.fields, f)
+		n.hot = append(n.hot, h)
 	}
 }
 
-// keyWords is a key of up to 16 bytes as two little-endian words, so it can be
-// written with two stores instead of a copy call.
-type keyWords struct {
-	lo, hi uint64
-	n      int
-}
-
-func packKey(key string) keyWords {
-	var buf [16]byte
-	copy(buf[:], key)
-	return keyWords{binary.LittleEndian.Uint64(buf[:8]), binary.LittleEndian.Uint64(buf[8:]), len(key)}
+// marshals reports whether t or *t has a MarshalJSON or MarshalText method.
+func marshals(t reflect.Type) bool {
+	pt := reflect.PointerTo(t)
+	return t.Implements(marshalerType) || pt.Implements(marshalerType) ||
+		t.Implements(textMarshalerType) || pt.Implements(textMarshalerType)
 }
 
 // zeroTest returns the omitzero predicate for t: its IsZero method when it has
