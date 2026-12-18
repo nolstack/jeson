@@ -28,6 +28,7 @@ type Decoder struct {
 	scanned int64    // bytes consumed before buf[0]
 	rerr    error    // what the reader returned last, io.EOF included
 	tail    [16]byte // holds the unread bytes once the buffer is given up
+	box     *[]byte  // what the buffer came out of the pool in
 
 	frame   frame // the value now arriving, when it spans reads
 	crowded bool  // the first read filled the buffer
@@ -560,7 +561,8 @@ func (dec *Decoder) reserve(size int) {
 		return
 	}
 	var grown []byte
-	if held, _ := inputs.Get().(*[]byte); held != nil && cap(*held) >= size {
+	held, _ := inputs.Get().(*[]byte)
+	if held != nil && cap(*held) >= size {
 		grown = (*held)[:len(dec.buf)]
 	} else {
 		grown = make([]byte, len(dec.buf), size)
@@ -568,14 +570,22 @@ func (dec *Decoder) reserve(size int) {
 	copy(grown, dec.buf)
 	dec.recycle()
 	dec.buf = grown
+	if held != nil {
+		// Kept to hand the buffer back in.
+		dec.box = held
+	}
 }
 
 // recycle gives the buffer up for reuse. Nothing decoded points into it:
 // strings and byte slices are copied out as they are decoded.
 func (dec *Decoder) recycle() {
 	if c := cap(dec.buf); c > len(dec.tail) && c <= maxPooled {
-		held := dec.buf[:0]
-		inputs.Put(&held)
+		box := dec.box
+		if box == nil {
+			box = new([]byte)
+		}
+		*box, dec.box = dec.buf[:0], nil
+		inputs.Put(box)
 	}
 	dec.buf = nil
 }
