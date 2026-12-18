@@ -33,6 +33,11 @@ type decoder struct {
 	// an input on; see unescape.
 	scratch []byte
 	escaped bool
+
+	// blocks are the arrays that pointed-to values are currently being
+	// carved from, for the pointer types met most recently.
+	blocks    [4]block
+	nextBlock int
 }
 
 // value decodes the JSON value starting at s[i] into p. i must already be past
@@ -81,7 +86,7 @@ func (d *decoder) value(n *node, p unsafe.Pointer, i int) (int, error) {
 	case kPtr:
 		pp := (*unsafe.Pointer)(p)
 		if *pp == nil {
-			*pp = reflect.New(n.rtype).UnsafePointer()
+			*pp = d.alloc(n)
 		}
 		return d.value(n.elem, *pp, i)
 	case kSlice:
@@ -182,6 +187,49 @@ func (d *decoder) value(n *node, p unsafe.Pointer, i int) (int, error) {
 		return end, nil
 	}
 	return i, errBail
+}
+
+// block is a run of values of one pointer type allocated together.
+type block struct {
+	node  *node
+	base  unsafe.Pointer
+	used  int
+	count int
+	step  int // index into node.blocks of the next array to allocate
+}
+
+// alloc returns zeroed memory for one value that a pointer of type n points
+// to. Values of a type that recurs within one input are carved out of small
+// shared arrays, doubling from one up to blockMax, instead of being allocated
+// one by one. The first value of a type always stands alone, so a type seen
+// once costs nothing extra; the price is that values sharing an array are
+// freed together.
+func (d *decoder) alloc(n *node) unsafe.Pointer {
+	if n.blocks[0] == nil {
+		return reflect.New(n.rtype).UnsafePointer()
+	}
+	var b *block
+	for k := range d.blocks {
+		if d.blocks[k].node == n {
+			b = &d.blocks[k]
+			break
+		}
+	}
+	if b == nil {
+		b = &d.blocks[d.nextBlock]
+		d.nextBlock = (d.nextBlock + 1) % len(d.blocks)
+		*b = block{node: n}
+	}
+	if b.used == b.count {
+		b.base = reflect.New(n.blocks[b.step]).UnsafePointer()
+		b.used, b.count = 0, 1<<b.step
+		if b.step+1 < len(n.blocks) && n.blocks[b.step+1] != nil {
+			b.step++
+		}
+	}
+	ptr := unsafe.Add(b.base, uintptr(b.used)*n.elemSize)
+	b.used++
+	return ptr
 }
 
 func (d *decoder) null(n *node, p unsafe.Pointer, i int) (int, error) {
@@ -562,6 +610,21 @@ func (d *decoder) digits(i int) (uint64, int, bool) {
 	s := d.s
 	start := i
 	var u uint64
+	// Eight digits at a time while there are that many. The test adds 0x46
+	// to carry out of any byte above '9' and subtracts '0' to borrow out of
+	// any byte below it. The three multiplies then fold the eight digit
+	// values pairwise into one number.
+	for i+8 <= len(s) {
+		w := load64(s, i)
+		if ((w+0x4646464646464646)|(w-0x3030303030303030))&msb != 0 {
+			break
+		}
+		w -= 0x3030303030303030
+		w = (w * 10) + (w >> 8)
+		w = (((w & 0x000000FF000000FF) * 0x000F424000000064) + (((w >> 16) & 0x000000FF000000FF) * 0x0000271000000001)) >> 32
+		u = u*100000000 + w
+		i += 8
+	}
 	for i < len(s) {
 		c := s[i] - '0'
 		if c > 9 {
@@ -676,6 +739,23 @@ func (d *decoder) float(p unsafe.Pointer, i, bitSize int) (int, error) {
 	return end, nil
 }
 
+// significantDigits counts the mantissa digits of a number, leaving out
+// leading zeros.
+func significantDigits(num string) int {
+	n := 0
+	for i := 0; i < len(num); i++ {
+		c := num[i]
+		if c|0x20 == 'e' {
+			break
+		}
+		if c < '0' || c > '9' || (n == 0 && c == '0') {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
 // number parses the JSON number at s[i] as a float of the given size.
 func (d *decoder) number(i, bitSize int) (float64, int, bool) {
 	s := d.s
@@ -746,9 +826,12 @@ func (d *decoder) number(i, bitSize int) (float64, int, bool) {
 		exp += e
 	}
 
-	// With at most 15 digits and a power of ten that float64 represents
-	// exactly, a single multiply or divide is correctly rounded.
-	if bitSize == 64 && nd <= 15 && exp >= -22 && exp <= 22 {
+	// With a mantissa and a power of ten that float64 both represent exactly,
+	// a single multiply or divide is correctly rounded. The mantissa read
+	// above is exact unless it overflowed, which takes more than 19 digits
+	// not counting leading zeros.
+	if bitSize == 64 && mant <= 1<<53 && exp >= -22 && exp <= 22 &&
+		(nd <= 19 || significantDigits(s[start:i]) <= 19) {
 		f := float64(mant)
 		if exp < 0 {
 			f /= pow10[-exp]

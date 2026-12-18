@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -304,6 +305,94 @@ func TestFloatDecimals(t *testing.T) {
 		}
 	}
 	flush()
+}
+
+// TestIntegerDigits decodes integers of every length, valid and not, as both
+// signed and unsigned, and compares with encoding/json.
+func TestIntegerDigits(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 4))
+	for range 300_000 {
+		digits := rng.IntN(21) + 1
+		var b []byte
+		if rng.IntN(3) == 0 {
+			b = append(b, '-')
+		}
+		for k := range digits {
+			d := byte('0' + rng.IntN(10))
+			if k == 0 && digits > 1 && d == '0' && rng.IntN(8) != 0 {
+				d = '1'
+			}
+			b = append(b, d)
+		}
+		// Now and then a byte that is not a digit, somewhere inside.
+		if rng.IntN(50) == 0 {
+			b[rng.IntN(len(b))] = "/:.e+ a"[rng.IntN(7)]
+		}
+		var wantI, gotI int64
+		var wantU, gotU uint64
+		if we, ge := json.Unmarshal(b, &wantI), jeson.Unmarshal(b, &gotI); (we == nil) != (ge == nil) || (we == nil && wantI != gotI) {
+			t.Fatalf("int64 %q: std %d %v, jeson %d %v", b, wantI, we, gotI, ge)
+		}
+		if we, ge := json.Unmarshal(b, &wantU), jeson.Unmarshal(b, &gotU); (we == nil) != (ge == nil) || (we == nil && wantU != gotU) {
+			t.Fatalf("uint64 %q: std %d %v, jeson %d %v", b, wantU, we, gotU, ge)
+		}
+	}
+}
+
+// TestBlockAllocation decodes many pointers of several types in one input, so
+// that they share arrays, and checks every value after a collection.
+func TestBlockAllocation(t *testing.T) {
+	type leaf struct {
+		N    int
+		Name *string
+	}
+	type tree struct {
+		Leaves []*leaf
+		Kids   []*tree
+		Ints   []*int
+	}
+	var src tree
+	for i := range 40 {
+		name := fmt.Sprint("leaf-", i)
+		n := i
+		src.Leaves = append(src.Leaves, &leaf{N: i, Name: &name})
+		src.Ints = append(src.Ints, &n)
+		kid := &tree{}
+		for j := range i % 5 {
+			kid.Leaves = append(kid.Leaves, &leaf{N: i*100 + j})
+		}
+		src.Kids = append(src.Kids, kid)
+	}
+	data, err := json.Marshal(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []*tree
+	for range 50 {
+		v := new(tree)
+		if err := jeson.Unmarshal(data, v); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, v)
+	}
+	// Keep one value from each decode and let the rest go.
+	kept := make([]*leaf, len(got))
+	for i, v := range got {
+		kept[i] = v.Leaves[i%40]
+	}
+	runtime.GC()
+	for i, v := range got {
+		if !reflect.DeepEqual(v, &src) {
+			t.Fatalf("decode %d differs from the source", i)
+		}
+	}
+	got = nil
+	runtime.GC()
+	for i, l := range kept {
+		if l.N != i%40 || *l.Name != fmt.Sprint("leaf-", i%40) {
+			t.Fatalf("kept leaf %d is %d %q", i, l.N, *l.Name)
+		}
+	}
 }
 
 func TestMarshalIndent(t *testing.T) {

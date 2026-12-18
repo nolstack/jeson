@@ -61,6 +61,7 @@ type node struct {
 	length   int
 	empty    unsafe.Pointer
 	arrays   [11]reflect.Type // backing array types for capacities 1<<k
+	blocks   [5]reflect.Type  // for pointers: arrays of 1<<k pointed-to values
 	fields   []field
 	byExact  map[string]int
 	byFold   map[string]int
@@ -136,6 +137,9 @@ func byteMask(n int) uint64 {
 }
 
 const maxShapes = 4
+
+// blockBytes caps the size of one block of pointed-to values.
+const blockBytes = 2048
 
 // remember publishes fresh. It replaces old when fresh covers more keys, or is
 // added as another layout when old is nil.
@@ -260,6 +264,15 @@ func compile(t reflect.Type, seen map[reflect.Type]*node) *node {
 	case reflect.Pointer:
 		n.kind, n.rtype = kPtr, t.Elem()
 		n.elem = compile(t.Elem(), seen)
+		n.elemSize = t.Elem().Size()
+		// Array types of 1, 2, 4, 8 and 16 values for block allocation, as
+		// far as a block stays within blockBytes.
+		for k := range n.blocks {
+			if n.elemSize == 0 || n.elemSize<<k > blockBytes {
+				break
+			}
+			n.blocks[k] = reflect.ArrayOf(1<<k, t.Elem())
+		}
 	case reflect.Slice:
 		n.kind = kSlice
 		if t.Elem().Kind() == reflect.Uint8 {
