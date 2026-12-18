@@ -140,10 +140,9 @@ func check(t testing.TB, newTarget func() any, in []byte) {
 	wantErr := json.Unmarshal(in, want)
 	gotErr := jeson.Unmarshal(in, got)
 	if errText(wantErr) != errText(gotErr) {
-		t.Fatalf("%q into %T:\nstd   err %v\njeson err %v", in, want, wantErr, gotErr)
-	}
-	if wantErr == nil && !reflect.DeepEqual(want, got) {
-		t.Fatalf("%q into %T:\nwant %+v\ngot  %+v", in, want, want, got)
+		t.Errorf("%.300q into %T:\nstd   err %v\njeson err %v", in, want, wantErr, gotErr)
+	} else if wantErr == nil && !reflect.DeepEqual(want, got) {
+		t.Errorf("%.300q into %T:\nwant %+v\ngot  %+v", in, want, want, got)
 	}
 }
 
@@ -154,8 +153,49 @@ func TestOracle(t *testing.T) {
 			for _, in := range inputs {
 				check(t, target.new, []byte(in))
 			}
+			if t.Failed() {
+				t.Fatalf("stopping at target %s", target.name)
+			}
 		}
 	}
+}
+
+// TestFallbackOnValidInput lists valid inputs that jeson still hands to
+// encoding/json. The allowed set is small and deliberate.
+func TestFallbackOnValidInput(t *testing.T) {
+	allowed := func(target, in string) bool {
+		switch {
+		case strings.HasPrefix(in, strings.Repeat(`{"n":`, 600)):
+			return true // deeper than jeson's own recursion limit
+		case target == "odd":
+			return true // types encoding/json itself cannot decode
+		case target == "anyHoldingPtr" && in == `null`:
+			return true
+		case strings.HasPrefix(target, "embed") && strings.Contains(in, `"extra":null`):
+			return true // null aimed through an embedded pointer
+		}
+		return false
+	}
+	valid, native, excused := 0, 0, 0
+	for _, target := range targets {
+		for _, in := range inputs {
+			if json.Unmarshal([]byte(in), target.new()) != nil {
+				continue
+			}
+			valid++
+			before := jeson.Fallbacks()
+			_ = jeson.Unmarshal([]byte(in), target.new())
+			switch {
+			case jeson.Fallbacks() == before:
+				native++
+			case allowed(target.name, in):
+				excused++
+			default:
+				t.Errorf("%s: fell back on valid input %.200q", target.name, in)
+			}
+		}
+	}
+	t.Logf("%d valid pairs: %d native, %d excused fallbacks", valid, native, excused)
 }
 
 func TestLayouts(t *testing.T) {

@@ -20,7 +20,6 @@ func (d *decoder) object(n *node, p unsafe.Pointer, i int) (int, error) {
 		return i, errBail
 	}
 	i++
-	start := i
 
 	// Fast path: replay a layout learned from an earlier object. Each entry
 	// is one memory compare covering separator, key, colon and whitespace.
@@ -51,8 +50,7 @@ func (d *decoder) object(n *node, p unsafe.Pointer, i int) (int, error) {
 			}
 			var err error
 			if e.field >= 0 {
-				f := &n.fields[e.field]
-				i, err = d.value(f.node, unsafe.Add(p, f.offset), i)
+				i, err = d.field(&n.fields[e.field], p, i)
 			} else {
 				i, err = d.skip(i)
 			}
@@ -66,7 +64,14 @@ func (d *decoder) object(n *node, p unsafe.Pointer, i int) (int, error) {
 			return i + len(sh.tail), nil
 		}
 	}
-	return d.objectSlow(n, p, sh, start, i, k > 0)
+	return d.objectSlow(n, p, sh, k, i)
+}
+
+// mayLearn rations layout recording: freely at first, then once every 32
+// objects that needed the slow path, so a type can still adapt later on.
+func (n *node) mayLearn() bool {
+	c := n.relearns.Add(1)
+	return c <= maxRelearns || c&31 == 0
 }
 
 // resync finds a later entry matching rest, for objects that omit optional
@@ -84,16 +89,17 @@ func resync(entries []shapeEntry, k int, rest string) int {
 	return -1
 }
 
-// objectSlow parses the rest of an object key by key. i is either just past
-// '{' or just past a value, as told by after. While the node still has relearn
-// budget it re-reads the object from start and records its layout.
-func (d *decoder) objectSlow(n *node, p unsafe.Pointer, sh *shape, start, i int, after bool) (int, error) {
+// objectSlow parses the rest of an object key by key, after the first k
+// entries of sh were replayed. i is just past '{' when k is zero and just past
+// a value otherwise. When allowed it records the layout: the replayed entries,
+// including optional ones this object left out, followed by what it reads.
+func (d *decoder) objectSlow(n *node, p unsafe.Pointer, sh *shape, k, i int) (int, error) {
 	s := d.s
-	learn := n.relearns.Load() < maxRelearns
+	after := k > 0
+	learn := n.mayLearn()
 	var rec []shapeEntry
-	if learn {
-		n.relearns.Add(1)
-		i, after = start, false
+	if learn && sh != nil {
+		rec = append(make([]shapeEntry, 0, len(sh.entries)+4), sh.entries[:k]...)
 	}
 
 	fields := n.fields
@@ -127,14 +133,14 @@ func (d *decoder) objectSlow(n *node, p unsafe.Pointer, sh *shape, start, i int,
 			idx = next
 			i += len(fields[next].key)
 		} else {
-			j, _ := d.strEnd(i + 1)
-			if j >= len(s) || s[j] != '"' {
-				return i, errBail
+			name, end, _, err := d.text(i + 1)
+			if err != nil {
+				return end, err
 			}
-			if found, ok := n.find(s[i+1 : j]); ok {
+			if found, ok := n.find(name); ok {
 				idx = found
 			}
-			i = j + 1
+			i = end
 		}
 
 		i = d.ws(i)
@@ -154,7 +160,7 @@ func (d *decoder) objectSlow(n *node, p unsafe.Pointer, sh *shape, start, i int,
 		var err error
 		if idx >= 0 {
 			next = idx + 1
-			i, err = d.value(fields[idx].node, unsafe.Add(p, fields[idx].offset), i)
+			i, err = d.field(&fields[idx], p, i)
 		} else {
 			i, err = d.skip(i)
 		}
@@ -166,18 +172,29 @@ func (d *decoder) objectSlow(n *node, p unsafe.Pointer, sh *shape, start, i int,
 	}
 }
 
+// field decodes the value at s[i] into field f of the struct at p.
+func (d *decoder) field(f *field, p unsafe.Pointer, i int) (int, error) {
+	if f.hops == nil {
+		return d.value(f.node, unsafe.Add(p, f.offset), i)
+	}
+	// A null aimed through an embedded pointer is left to encoding/json.
+	if i < len(d.s) && d.s[i] == 'n' {
+		return i, errBail
+	}
+	fp, ok := f.addr(p)
+	if !ok {
+		return i, errBail
+	}
+	return d.value(f.node, fp, i)
+}
+
+// find resolves a key to a field index: an exact match first, then a
+// case-insensitive one.
 func (n *node) find(name string) (int, bool) {
+	if idx, ok := n.byExact[name]; ok {
+		return idx, true
+	}
 	var buf [64]byte
-	if len(name) > len(buf) {
-		return 0, false
-	}
-	for k := range len(name) {
-		c := name[k]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		buf[k] = c
-	}
-	idx, ok := n.byFold[string(buf[:len(name)])]
+	idx, ok := n.byFold[string(foldKey(buf[:0], name))]
 	return idx, ok
 }

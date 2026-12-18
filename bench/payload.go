@@ -107,6 +107,11 @@ func Cases() []Case {
 		{"Large", mustMarshal(orders, false), func() any { return new([]Order) }},
 		{"LargeSparse", sparse(orders), func() any { return new([]Order) }},
 		{"LargeSorted", sorted(orders), func() any { return new([]Order) }},
+		{"MediumAny", medium, func() any { return new(any) }},
+		{"MediumMap", medium, func() any { return new(map[string]any) }},
+		{"LargeAny", mustMarshal(orders, false), func() any { return new(any) }},
+		{"StringMap", stringMap(), func() any { return new(map[string]string) }},
+		{"IntMap", intMap(), func() any { return new(map[string]int) }},
 	}
 }
 
@@ -164,6 +169,22 @@ func sorted(orders []Order) []byte {
 		panic(err)
 	}
 	return mustMarshal(out, false)
+}
+
+func stringMap() []byte {
+	m := map[string]string{}
+	for i := range 40 {
+		m[fmt.Sprintf("header-key-%02d", i)] = fmt.Sprintf("nilai header nomor %d yang cukup panjang", i)
+	}
+	return mustMarshal(m, false)
+}
+
+func intMap() []byte {
+	m := map[string]int{}
+	for i := range 40 {
+		m[fmt.Sprintf("counter_%02d", i)] = i * 7919
+	}
+	return mustMarshal(m, false)
 }
 
 func mustMarshal(v any, indent bool) []byte {

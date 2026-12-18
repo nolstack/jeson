@@ -1,6 +1,9 @@
 package jeson
 
 import (
+	"encoding"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"math/bits"
 	"reflect"
@@ -22,8 +25,9 @@ type sliceHeader struct {
 }
 
 type decoder struct {
-	s     string
-	depth int
+	s      string
+	depth  int
+	arrays [4]int // last []any length seen per depth, as a capacity guess
 }
 
 // value decodes the JSON value starting at s[i] into p. i must already be past
@@ -35,16 +39,14 @@ func (d *decoder) value(n *node, p unsafe.Pointer, i int) (int, error) {
 	}
 	c := s[i]
 	if c == 'n' {
-		if !strings.HasPrefix(s[i:], "null") {
-			return i, errBail
-		}
 		switch n.kind {
-		case kPtr:
-			*(*unsafe.Pointer)(p) = nil
-		case kSlice:
-			*(*sliceHeader)(p) = sliceHeader{}
+		case kUnmarshaler, kRaw, kQuoted:
+			// These see the null themselves.
+		case kUnsupported:
+			return i, errBail
+		default:
+			return d.null(n, p, i)
 		}
-		return i + 4, nil
 	}
 
 	switch n.kind {
@@ -81,8 +83,143 @@ func (d *decoder) value(n *node, p unsafe.Pointer, i int) (int, error) {
 		return d.slice(n, p, i)
 	case kStruct:
 		return d.object(n, p, i)
+	case kArray:
+		return d.array(n, p, i)
+	case kBytes:
+		if c == '[' {
+			return d.slice(n, p, i)
+		}
+		if c != '"' {
+			return i, errBail
+		}
+		return d.bytes(p, i+1)
+	case kMapStrAny:
+		if c != '{' {
+			return i, errBail
+		}
+		mp := (*map[string]any)(p)
+		if *mp == nil {
+			*mp = map[string]any{}
+		}
+		return d.anyObject(*mp, i+1)
+	case kMapStrStr:
+		return d.mapStrStr(p, i)
+	case kMapTyped:
+		return d.mapTyped(n, p, i)
+	case kMap:
+		return d.mapReflect(n, p, i)
+	case kAny:
+		return d.iface(p, i)
+	case kNumber:
+		return d.jsonNumber(p, i)
+	case kRaw:
+		end, err := d.skip(i)
+		if err != nil {
+			return end, err
+		}
+		bp := (*[]byte)(p)
+		*bp = append((*bp)[:0], s[i:end]...)
+		return end, nil
+	case kUnmarshaler:
+		end, err := d.skip(i)
+		if err != nil {
+			return end, err
+		}
+		// Hand over the caller's own bytes, capped so an append cannot
+		// overwrite what follows.
+		raw := unsafe.Slice(unsafe.StringData(s), len(s))[i:end:end]
+		u := reflect.NewAt(n.rtype, p).Interface().(json.Unmarshaler)
+		if u.UnmarshalJSON(raw) != nil {
+			return i, errBail
+		}
+		return end, nil
+	case kTextUnmarshaler:
+		if c != '"' {
+			return i, errBail
+		}
+		out, end, _, err := d.text(i + 1)
+		if err != nil {
+			return end, err
+		}
+		u := reflect.NewAt(n.rtype, p).Interface().(encoding.TextUnmarshaler)
+		if u.UnmarshalText([]byte(out)) != nil {
+			return i, errBail
+		}
+		return end, nil
+	case kQuoted:
+		if c == 'n' {
+			return d.value(n.elem, p, i)
+		}
+		if c != '"' {
+			return i, errBail
+		}
+		out, end, _, err := d.text(i + 1)
+		if err != nil {
+			return end, err
+		}
+		sub := decoder{s: out}
+		if e, err := sub.value(n.elem, p, 0); err != nil || e != len(out) {
+			return i, errBail
+		}
+		return end, nil
 	}
 	return i, errBail
+}
+
+func (d *decoder) null(n *node, p unsafe.Pointer, i int) (int, error) {
+	if !strings.HasPrefix(d.s[i:], "null") {
+		return i, errBail
+	}
+	switch n.kind {
+	case kPtr, kMap, kMapStrAny, kMapStrStr, kMapTyped:
+		*(*unsafe.Pointer)(p) = nil
+	case kSlice, kBytes:
+		*(*sliceHeader)(p) = sliceHeader{}
+	case kAny:
+		if holdsPointer(*(*any)(p)) {
+			return i, errBail
+		}
+		*(*any)(p) = nil
+	case kIface:
+		*(*[2]unsafe.Pointer)(p) = [2]unsafe.Pointer{}
+	case kTextUnmarshaler:
+		// UnmarshalText is not called for null; the value is cleared the
+		// way its underlying kind would be.
+		switch n.rtype.Kind() {
+		case reflect.Slice:
+			*(*sliceHeader)(p) = sliceHeader{}
+		case reflect.Map:
+			*(*unsafe.Pointer)(p) = nil
+		}
+	}
+	return i + 4, nil
+}
+
+func holdsPointer(v any) bool {
+	if v == nil {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	return rv.Kind() == reflect.Pointer && !rv.IsNil()
+}
+
+// iface decodes into an empty interface. A non-nil pointer already stored in
+// it is decoded into; anything else is replaced by a generic value.
+func (d *decoder) iface(p unsafe.Pointer, i int) (int, error) {
+	ip := (*any)(p)
+	if holdsPointer(*ip) {
+		root := lookup((*eface)(p).typ, *ip)
+		if root == nil {
+			return i, errBail
+		}
+		return d.value(root, (*eface)(p).data, i)
+	}
+	v, end, err := d.any(i)
+	if err != nil {
+		return end, err
+	}
+	*ip = v
+	return end, nil
 }
 
 func (d *decoder) slice(n *node, p unsafe.Pointer, i int) (int, error) {
@@ -96,7 +233,10 @@ func (d *decoder) slice(n *node, p unsafe.Pointer, i int) (int, error) {
 	i = d.ws(i + 1)
 	h := (*sliceHeader)(p)
 	if i < len(s) && s[i] == ']' {
-		*h = sliceHeader{data: n.empty}
+		if h.data == nil {
+			h.data = n.empty
+		}
+		h.len = 0
 		d.depth--
 		return i + 1, nil
 	}
@@ -107,8 +247,15 @@ func (d *decoder) slice(n *node, p unsafe.Pointer, i int) (int, error) {
 	if want == 0 {
 		want = 4
 	}
-	*h = sliceHeader{}
-	length, capacity := 0, 0
+	// Like encoding/json, an existing backing array is reused and its
+	// elements are decoded into without being cleared first.
+	length, capacity := 0, h.cap
+	if h.data == nil {
+		capacity = 0
+	} else if capacity > 0 {
+		want = capacity * 2
+	}
+	h.len = 0
 	for {
 		if length == capacity {
 			capacity = n.grow(p, length, want)
@@ -168,22 +315,131 @@ func (n *node) grow(p unsafe.Pointer, length, want int) int {
 	return 1 << k
 }
 
-// str decodes a string whose opening quote is at s[i-1].
-func (d *decoder) str(p unsafe.Pointer, i int) (int, error) {
+// array fills a fixed-size array: extra input elements are validated and
+// dropped, missing ones leave zero values.
+func (d *decoder) array(n *node, p unsafe.Pointer, i int) (int, error) {
+	s := d.s
+	if s[i] != '[' {
+		return i, errBail
+	}
+	if d.depth++; d.depth > maxDepth {
+		return i, errBail
+	}
+	i = d.ws(i + 1)
+	if i >= len(s) {
+		return i, errBail
+	}
+	k := 0
+	if s[i] == ']' {
+		i++
+	} else {
+		for {
+			var err error
+			if k < n.length {
+				i, err = d.value(n.elem, unsafe.Add(p, uintptr(k)*n.elemSize), i)
+			} else {
+				i, err = d.skip(i)
+			}
+			if err != nil {
+				return i, err
+			}
+			k++
+			i = d.ws(i)
+			if i >= len(s) {
+				return i, errBail
+			}
+			if s[i] == ']' {
+				i++
+				break
+			}
+			if s[i] != ',' {
+				return i, errBail
+			}
+			i = d.ws(i + 1)
+		}
+	}
+	if k < n.length {
+		av := reflect.NewAt(n.rtype, p).Elem()
+		for ; k < n.length; k++ {
+			av.Index(k).SetZero()
+		}
+	}
+	d.depth--
+	return i, nil
+}
+
+// bytes decodes a base64 string whose opening quote is at s[i-1].
+func (d *decoder) bytes(p unsafe.Pointer, i int) (int, error) {
+	out, end, _, err := d.text(i)
+	if err != nil {
+		return end, err
+	}
+	b := make([]byte, base64.StdEncoding.DecodedLen(len(out)))
+	n, err := base64.StdEncoding.Decode(b, unsafe.Slice(unsafe.StringData(out), len(out)))
+	if err != nil {
+		return i, errBail
+	}
+	*(*[]byte)(p) = b[:n]
+	return end, nil
+}
+
+func (d *decoder) jsonNumber(p unsafe.Pointer, i int) (int, error) {
+	s := d.s
+	if s[i] != '"' {
+		end, err := d.skipNumber(i)
+		if err != nil {
+			return end, err
+		}
+		*(*string)(p) = strings.Clone(s[i:end])
+		return end, nil
+	}
+	out, end, raw, err := d.text(i + 1)
+	if err != nil {
+		return end, err
+	}
+	sub := decoder{s: out}
+	if out == "" {
+		return i, errBail
+	}
+	if e, err := sub.skipNumber(0); err != nil || e != len(out) {
+		return i, errBail
+	}
+	if raw {
+		out = strings.Clone(out)
+	}
+	*(*string)(p) = out
+	return end, nil
+}
+
+// text decodes the string whose opening quote is at s[i-1]. raw reports that
+// out is a slice of the input, which the caller must copy before keeping.
+func (d *decoder) text(i int) (out string, end int, raw bool, err error) {
 	s := d.s
 	j, seen := d.strEnd(i)
 	if j >= len(s) {
-		return j, errBail
+		return "", j, false, errBail
 	}
 	if s[j] != '"' {
-		return d.strEscaped(p, i, j)
+		out, end, err = d.unescape(i, j)
+		return out, end, false, err
 	}
 	if seen&msb != 0 && !utf8.ValidString(s[i:j]) {
-		*(*string)(p) = toValidUTF8(s[i:j])
-	} else {
-		*(*string)(p) = strings.Clone(s[i:j])
+		return toValidUTF8(s[i:j]), j + 1, false, nil
 	}
-	return j + 1, nil
+	return s[i:j], j + 1, true, nil
+}
+
+// str decodes a string whose opening quote is at s[i-1] into p.
+func (d *decoder) str(p unsafe.Pointer, i int) (int, error) {
+	out, end, raw, err := d.text(i)
+	if err != nil {
+		return end, err
+	}
+	if raw {
+		out = strings.Clone(out)
+	}
+	*(*string)(p) = out
+	return end, nil
 }
 
 // toValidUTF8 replaces every invalid byte with U+FFFD.
@@ -197,11 +453,13 @@ func toValidUTF8(s string) string {
 	return string(b)
 }
 
-func (d *decoder) strEscaped(p unsafe.Pointer, start, j int) (int, error) {
+// unescape decodes a string that starts at start and has its first escape or
+// control byte at j.
+func (d *decoder) unescape(start, j int) (string, int, error) {
 	s := d.s
 	end, err := d.skipString(j)
 	if err != nil {
-		return end, err
+		return "", end, err
 	}
 	// Unescaping never grows a string, so the raw length bounds the result.
 	buf := make([]byte, 0, end-1-start)
@@ -253,11 +511,11 @@ func (d *decoder) strEscaped(p unsafe.Pointer, start, j int) (int, error) {
 	if !utf8.ValidString(out) {
 		out = toValidUTF8(out)
 	}
-	*(*string)(p) = out
-	return end, nil
+	return out, end, nil
 }
 
-// digits accumulates up to 18 decimal digits; longer runs bail.
+// digits reads an unsigned decimal integer, rejecting leading zeros, fractions,
+// exponents and values beyond uint64.
 func (d *decoder) digits(i int) (uint64, int, bool) {
 	s := d.s
 	start := i
@@ -271,11 +529,19 @@ func (d *decoder) digits(i int) (uint64, int, bool) {
 		i++
 	}
 	n := i - start
-	if n == 0 || n > 18 || (n > 1 && s[start] == '0') {
+	if n == 0 || (n > 1 && s[start] == '0') {
 		return 0, i, false
 	}
 	if i < len(s) && (s[i] == '.' || s[i]|0x20 == 'e') {
 		return 0, i, false
+	}
+	if n >= 20 {
+		// Only here can the accumulation above have wrapped.
+		v, err := strconv.ParseUint(s[start:i], 10, 64)
+		if err != nil {
+			return 0, i, false
+		}
+		u = v
 	}
 	return u, i, true
 }
@@ -289,9 +555,17 @@ func (d *decoder) integer(n *node, p unsafe.Pointer, i int) (int, error) {
 	if !ok {
 		return i, errBail
 	}
-	v := int64(u)
+	var v int64
 	if neg {
-		v = -v
+		if u > 1<<63 {
+			return i, errBail
+		}
+		v = -int64(u)
+	} else {
+		if u >= 1<<63 {
+			return i, errBail
+		}
+		v = int64(u)
 	}
 	switch n.size {
 	case 1:
@@ -348,6 +622,20 @@ var pow10 = [...]float64{
 }
 
 func (d *decoder) float(p unsafe.Pointer, i, bitSize int) (int, error) {
+	f, end, ok := d.number(i, bitSize)
+	if !ok {
+		return end, errBail
+	}
+	if bitSize == 32 {
+		*(*float32)(p) = float32(f)
+	} else {
+		*(*float64)(p) = f
+	}
+	return end, nil
+}
+
+// number parses the JSON number at s[i] as a float of the given size.
+func (d *decoder) number(i, bitSize int) (float64, int, bool) {
 	s := d.s
 	start := i
 	neg := s[i] == '-'
@@ -367,7 +655,7 @@ func (d *decoder) float(p unsafe.Pointer, i, bitSize int) (int, error) {
 	}
 	nd := i - intStart
 	if nd == 0 || (nd > 1 && s[intStart] == '0') {
-		return i, errBail
+		return 0, i, false
 	}
 
 	exp := 0
@@ -384,7 +672,7 @@ func (d *decoder) float(p unsafe.Pointer, i, bitSize int) (int, error) {
 		}
 		frac := i - fracStart
 		if frac == 0 {
-			return i, errBail
+			return 0, i, false
 		}
 		nd += frac
 		exp = -frac
@@ -408,7 +696,7 @@ func (d *decoder) float(p unsafe.Pointer, i, bitSize int) (int, error) {
 			i++
 		}
 		if i == expStart {
-			return i, errBail
+			return 0, i, false
 		}
 		if expNeg {
 			e = -e
@@ -428,18 +716,9 @@ func (d *decoder) float(p unsafe.Pointer, i, bitSize int) (int, error) {
 		if neg {
 			f = -f
 		}
-		*(*float64)(p) = f
-		return i, nil
+		return f, i, true
 	}
 
 	f, err := strconv.ParseFloat(s[start:i], bitSize)
-	if err != nil {
-		return i, errBail
-	}
-	if bitSize == 32 {
-		*(*float32)(p) = float32(f)
-	} else {
-		*(*float64)(p) = f
-	}
-	return i, nil
+	return f, i, err == nil
 }

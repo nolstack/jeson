@@ -6,7 +6,6 @@ import (
 	"maps"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -24,24 +23,87 @@ const (
 	kPtr
 	kSlice
 	kStruct
+	kArray
+	kBytes
+	kMap
+	kMapStrAny
+	kMapStrStr
+	kMapTyped
+	kAny
+	kIface
+	kNumber
+	kRaw
+	kUnmarshaler
+	kTextUnmarshaler
+	kQuoted
+	kUnsupported
 )
 
-// node describes how to decode one Go type. Nodes are immutable once published.
+type keyKind uint8
+
+const (
+	keyString keyKind = iota + 1
+	keyInt
+	keyUint
+	keyText
+)
+
+// node describes how to decode one Go type. Everything except the learned
+// state at the bottom is immutable once published.
 type node struct {
 	kind     kind
 	size     uint8
+	keyKind  keyKind
 	elem     *node
 	rtype    reflect.Type
 	elemSize uintptr
+	length   int
 	empty    unsafe.Pointer
 	arrays   [11]reflect.Type // backing array types for capacities 1<<k
 	fields   []field
+	byExact  map[string]int
 	byFold   map[string]int
 
 	// Learned from previous inputs; advisory only.
 	shapes   atomic.Pointer[[]*shape]
 	relearns atomic.Int32
 	hint     atomic.Int32
+}
+
+type field struct {
+	key    string // quoted name, compared directly against the input
+	offset uintptr
+	hops   []hop
+	node   *node
+}
+
+// addr resolves the field inside the struct at p, allocating embedded pointers
+// on the way. It reports false when one of them cannot be allocated.
+func (f *field) addr(p unsafe.Pointer) (unsafe.Pointer, bool) {
+	for i := range f.hops {
+		h := &f.hops[i]
+		pp := (*unsafe.Pointer)(unsafe.Add(p, h.offset))
+		if *pp == nil {
+			if h.fixed {
+				return nil, false
+			}
+			*pp = reflect.New(h.elem).UnsafePointer()
+		}
+		p = *pp
+	}
+	return unsafe.Add(p, f.offset), true
+}
+
+// shape is the exact byte layout of an object seen earlier: the bytes between
+// consecutive values, and which field each value belongs to.
+type shape struct {
+	entries []shapeEntry
+	tail    string
+}
+
+type shapeEntry struct {
+	pre   string
+	field int32 // -1 skips the value
 }
 
 const maxShapes = 4
@@ -61,30 +123,15 @@ func (n *node) remember(old, fresh *shape) {
 			return
 		}
 		list[i] = fresh
-	case old == nil && len(list) < maxShapes:
+	case old != nil:
+		return
+	case len(list) < maxShapes:
 		list = append(list, fresh)
 	default:
-		return
+		// Full: rotate through the slots so stale layouts get replaced.
+		list[int(n.relearns.Load()>>5)%len(list)] = fresh
 	}
 	n.shapes.Store(&list)
-}
-
-// shape is the exact byte layout of an object seen earlier: the bytes between
-// consecutive values, and which field each value belongs to.
-type shape struct {
-	entries []shapeEntry
-	tail    string
-}
-
-type shapeEntry struct {
-	pre   string
-	field int32 // -1 skips the value
-}
-
-type field struct {
-	key    string // quoted name, compared directly against the input
-	offset uintptr
-	node   *node
 }
 
 var (
@@ -93,10 +140,14 @@ var (
 
 	unmarshalerType     = reflect.TypeFor[json.Unmarshaler]()
 	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+	rawMessageType      = reflect.TypeFor[json.RawMessage]()
+	numberType          = reflect.TypeFor[json.Number]()
+	mapStrAnyType       = reflect.TypeFor[map[string]any]()
+	mapStrStrType       = reflect.TypeFor[map[string]string]()
 )
 
 // lookup returns the decode plan for the pointer type behind typ, or nil when
-// the type must be handled by encoding/json.
+// v is not a pointer.
 func lookup(typ unsafe.Pointer, v any) *node {
 	if m := plans.Load(); m != nil {
 		if n, ok := (*m)[typ]; ok {
@@ -107,35 +158,52 @@ func lookup(typ unsafe.Pointer, v any) *node {
 }
 
 func publish(typ unsafe.Pointer, v any) *node {
-	var root *node
-	if t := reflect.TypeOf(v); t != nil && t.Kind() == reflect.Pointer {
-		if n, ok := compile(t.Elem(), map[reflect.Type]*node{}); ok {
-			root = n
-		}
-	}
-
 	planMu.Lock()
 	defer planMu.Unlock()
 	next := map[unsafe.Pointer]*node{}
 	if old := plans.Load(); old != nil {
+		if n, ok := (*old)[typ]; ok {
+			return n
+		}
 		maps.Copy(next, *old)
+	}
+	var root *node
+	if t := reflect.TypeOf(v); t != nil && t.Kind() == reflect.Pointer {
+		root = compile(t.Elem(), compiled)
 	}
 	next[typ] = root
 	plans.Store(&next)
 	return root
 }
 
-func compile(t reflect.Type, seen map[reflect.Type]*node) (*node, bool) {
+// compiled holds one node per type so that every use of a type shares its
+// learned state. Guarded by planMu.
+var compiled = map[reflect.Type]*node{}
+
+func compile(t reflect.Type, seen map[reflect.Type]*node) *node {
 	if n, ok := seen[t]; ok {
-		return n, true
+		return n
 	}
-	pt := reflect.PointerTo(t)
-	if pt.Implements(unmarshalerType) || pt.Implements(textUnmarshalerType) {
-		return nil, false
+	n := &node{rtype: t}
+	seen[t] = n
+
+	if t.Kind() != reflect.Pointer && t.Kind() != reflect.Interface {
+		switch pt := reflect.PointerTo(t); {
+		case t == rawMessageType:
+			n.kind = kRaw
+			return n
+		case t == numberType:
+			n.kind = kNumber
+			return n
+		case pt.Implements(unmarshalerType):
+			n.kind = kUnmarshaler
+			return n
+		case pt.Implements(textUnmarshalerType):
+			n.kind = kTextUnmarshaler
+			return n
+		}
 	}
 
-	n := &node{}
-	seen[t] = n
 	switch t.Kind() {
 	case reflect.String:
 		n.kind = kString
@@ -143,88 +211,94 @@ func compile(t reflect.Type, seen map[reflect.Type]*node) (*node, bool) {
 		n.kind = kBool
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		n.kind, n.size = kInt, uint8(t.Size())
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 		n.kind, n.size = kUint, uint8(t.Size())
 	case reflect.Float64:
 		n.kind = kFloat64
 	case reflect.Float32:
 		n.kind = kFloat32
 	case reflect.Pointer:
-		elem, ok := compile(t.Elem(), seen)
-		if !ok {
-			return nil, false
-		}
-		n.kind, n.elem, n.rtype = kPtr, elem, t.Elem()
+		n.kind, n.rtype = kPtr, t.Elem()
+		n.elem = compile(t.Elem(), seen)
 	case reflect.Slice:
+		n.kind = kSlice
 		if t.Elem().Kind() == reflect.Uint8 {
-			return nil, false
+			n.kind = kBytes
 		}
-		elem, ok := compile(t.Elem(), seen)
-		if !ok {
-			return nil, false
-		}
-		n.kind, n.elem, n.rtype = kSlice, elem, t
+		n.elem = compile(t.Elem(), seen)
 		n.elemSize = t.Elem().Size()
 		n.empty = reflect.MakeSlice(t, 0, 0).UnsafePointer()
 		for k := range n.arrays {
 			n.arrays[k] = reflect.ArrayOf(1<<k, t.Elem())
 		}
+	case reflect.Array:
+		n.kind, n.length = kArray, t.Len()
+		n.elem = compile(t.Elem(), seen)
+		n.elemSize = t.Elem().Size()
+	case reflect.Map:
+		compileMap(t, n, seen)
+	case reflect.Interface:
+		n.kind = kIface
+		if t.NumMethod() == 0 {
+			n.kind = kAny
+		}
 	case reflect.Struct:
-		if !compileStruct(t, n, seen) {
-			return nil, false
-		}
+		compileStruct(t, n, seen)
 	default:
-		return nil, false
+		n.kind = kUnsupported
 	}
-	return n, true
+	return n
 }
 
-func compileStruct(t reflect.Type, n *node, seen map[reflect.Type]*node) bool {
+func compileMap(t reflect.Type, n *node, seen map[reflect.Type]*node) {
+	kt := t.Key()
+	switch {
+	case reflect.PointerTo(kt).Implements(textUnmarshalerType):
+		n.keyKind = keyText
+	case kt.Kind() == reflect.String:
+		n.keyKind = keyString
+	case kt.Kind() >= reflect.Int && kt.Kind() <= reflect.Int64:
+		n.keyKind = keyInt
+	case kt.Kind() >= reflect.Uint && kt.Kind() <= reflect.Uintptr:
+		n.keyKind = keyUint
+	default:
+		n.kind = kUnsupported
+		return
+	}
+	n.kind = kMap
+	n.elem = compile(t.Elem(), seen)
+	// The typed fast paths cast the map pointer, which needs the exact type.
+	switch t {
+	case mapStrAnyType:
+		n.kind = kMapStrAny
+	case mapStrStrType:
+		n.kind = kMapStrStr
+	default:
+		if id, ok := typedMaps[t]; ok {
+			n.kind, n.size = kMapTyped, id
+		}
+	}
+}
+
+func compileStruct(t reflect.Type, n *node, seen map[reflect.Type]*node) {
 	n.kind = kStruct
+	n.byExact = map[string]int{}
 	n.byFold = map[string]int{}
-	for i := range t.NumField() {
-		sf := t.Field(i)
-		if sf.Anonymous {
-			return false
+	for _, c := range structFields(t) {
+		fn := compile(c.typ, seen)
+		if c.quoted {
+			fn = &node{kind: kQuoted, elem: fn, rtype: c.typ}
 		}
-		if !sf.IsExported() {
-			continue
+		idx := len(n.fields)
+		n.byExact[c.name] = idx
+		if folded := string(foldKey(nil, c.name)); !hasKey(n.byFold, folded) {
+			n.byFold[folded] = idx
 		}
-		name := sf.Name
-		if tag, ok := sf.Tag.Lookup("json"); ok {
-			tagName, opts, _ := strings.Cut(tag, ",")
-			if tagName == "-" && opts == "" {
-				continue
-			}
-			if strings.Contains(opts, "string") {
-				return false
-			}
-			if tagName != "" {
-				name = tagName
-			}
-		}
-		if strings.ContainsAny(name, `"\`) || !isASCII(name) {
-			return false
-		}
-		fn, ok := compile(sf.Type, seen)
-		if !ok {
-			return false
-		}
-		folded := strings.ToLower(name)
-		if _, dup := n.byFold[folded]; dup {
-			return false
-		}
-		n.byFold[folded] = len(n.fields)
-		n.fields = append(n.fields, field{key: `"` + name + `"`, offset: sf.Offset, node: fn})
+		n.fields = append(n.fields, field{key: `"` + c.name + `"`, offset: c.offset, hops: c.hops, node: fn})
 	}
-	return true
 }
 
-func isASCII(s string) bool {
-	for i := range len(s) {
-		if s[i] >= 0x80 {
-			return false
-		}
-	}
-	return true
+func hasKey(m map[string]int, k string) bool {
+	_, ok := m[k]
+	return ok
 }
