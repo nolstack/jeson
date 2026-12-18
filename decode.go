@@ -45,6 +45,24 @@ type decoder struct {
 	// carved from, for the pointer types met most recently.
 	blocks    [4]block
 	nextBlock int
+
+	// For a Decoder reading a stream: s[memoAt:memoEnd] is a member without
+	// a field that was already found valid, and shortAt is set to where
+	// such a member starts when the input ends inside it.
+	memoAt, memoEnd int
+	shortAt         int
+}
+
+// skipMember skips the value at s[i] of a member no field takes.
+func (d *decoder) skipMember(i int) (int, error) {
+	if d.memoEnd != 0 && i == d.memoAt {
+		return d.memoEnd, nil
+	}
+	end, err := d.skip(i)
+	if err == errShort {
+		d.shortAt = i
+	}
+	return end, err
 }
 
 // value decodes the JSON value starting at s[i] into p. i must already be past

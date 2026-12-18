@@ -336,6 +336,90 @@ func TestEncoderOracle(t *testing.T) {
 	}
 }
 
+// TestDecoderLongSkippedMember covers values whose longest member has no
+// field in the target and arrives over many reads: it is checked while it
+// arrives. Every case runs several times, since what a Decoder does depends
+// on what earlier values of the type were like.
+func TestDecoderLongSkippedMember(t *testing.T) {
+	type counted struct {
+		Count int    `json:"count"`
+		Name  string `json:"name"`
+		Tail  []int  `json:"tail"`
+	}
+	item := `{"id":7919,"name":"user \"1\"","score":0.125,"ok":false,"tags":["a","b\\"],"at":{"x":-1.5e3,"y":null}}`
+	items := "[" + strings.Repeat(item+", ", 300) + item + "]"
+	deep := strings.Repeat("[", 80) + strings.Repeat("]", 80)
+	deeper := strings.Repeat(`[{"a":`, 300) + "1" + strings.Repeat("}]", 300)
+	// late puts a fault into the last item instead of the first.
+	late := func(old, bad string) string {
+		at := strings.LastIndex(items, old)
+		return items[:at] + bad + items[at+len(old):]
+	}
+	docs := []string{
+		`{"items":` + items + `,"count":20000}`,
+		`{"count":1,"items":` + items + `}`,
+		`{"name":"n","items":` + items + `,"tail":[1,2,3],"more":` + items + `,"count":7}`,
+		` { "items" : ` + items + ` , "count" : 3 } {"count":4}`,
+		`{"items":` + strings.Repeat(`1234567890,`, 2000) + `0,"count":1}`,
+		`{"items":` + strings.Replace(items, "1234", "", 1) + `,"count":"wrong"}`,
+		`{"items":"` + strings.Repeat(`long string \" `, 500) + `","count":2}`,
+		`{"items":` + deep + `,"count":5}`,
+		`{"items":[` + items + `,` + deep + `],"count":6}`,
+		// Malformed inside the member, at its end, and after it.
+		`{"items":` + strings.Replace(items, `"ok":false`, `"ok":fals`, 1) + `,"count":1}`,
+		`{"items":` + late(`"ok":false`, `"ok":fals`) + `,"count":1}`,
+		`{"items":` + late(`"score":0.125`, `"score":0.`) + `,"count":1}`,
+		`{"items":` + late(`"tags":["a",`, `"tags":["a" `) + `,"count":1}`,
+		`{"items":` + late(`"b\\"`, `"b\q"`) + `,"count":1}`,
+		`{"items":` + late(`"y":null`, `"y" null`) + `,"count":1}`,
+		`{"items":` + late(`"at":{`, `"at":[`) + `,"count":1}`,
+		`{"items":` + deeper + `,"count":8}`,
+		`{"items":[` + items + `,` + deeper + `],"count":9}`,
+		`{"items":` + deeper[:len(deeper)-5] + `,"count":8}`,
+		`{"items":` + strings.Replace(items, `"score":0.125`, `"score":0.`, 1) + `,"count":1}`,
+		`{"items":` + items[:len(items)/2] + `,"count":1}`,
+		`{"items":` + items[:len(items)-1] + `,"count":1}`,
+		`{"items":` + items + `,"count":}`,
+		`{"items":` + items + ` "count":1}`,
+		`{"items":` + items[:len(items)/3],
+		`{"count":tru,"items":` + items + `}`,
+	}
+	for round := range 3 {
+		for _, doc := range docs {
+			for _, n := range []int{1, 7, 64, 1000, 4096, 1 << 20} {
+				std := json.NewDecoder(&chunked{data: []byte(doc), n: n})
+				own := jeson.NewDecoder(&chunked{data: []byte(doc), n: n})
+				for k := 0; k < 3; k++ {
+					var want, got counted
+					wantErr, gotErr := std.Decode(&want), own.Decode(&got)
+					if errText(wantErr) != errText(gotErr) {
+						t.Fatalf("round %d, %.40q in reads of %d, value %d:\nstd   %v\njeson %v", round, doc, n, k, wantErr, gotErr)
+					}
+					if wantErr == nil && !reflect.DeepEqual(want, got) {
+						t.Fatalf("round %d, %.40q in reads of %d, value %d:\nstd   %+v\njeson %+v", round, doc, n, k, want, got)
+					}
+					if std.InputOffset() != own.InputOffset() {
+						t.Fatalf("round %d, %.40q in reads of %d, value %d: offset %d, want %d", round, doc, n, k, own.InputOffset(), std.InputOffset())
+					}
+					if se, ok := wantErr.(*json.SyntaxError); ok {
+						if ge, _ := gotErr.(*json.SyntaxError); ge == nil || ge.Offset != se.Offset {
+							t.Fatalf("round %d, %.40q in reads of %d: syntax error %+v, want offset %d", round, doc, n, gotErr, se.Offset)
+						}
+					}
+					if te, ok := wantErr.(*json.UnmarshalTypeError); ok {
+						if ge, _ := gotErr.(*json.UnmarshalTypeError); ge == nil || ge.Offset != te.Offset {
+							t.Fatalf("round %d, %.40q in reads of %d: type error %+v, want offset %d", round, doc, n, gotErr, te.Offset)
+						}
+					}
+					if wantErr != nil {
+						break
+					}
+				}
+			}
+		}
+	}
+}
+
 // frameEnd is the plain form of the framing scan: brackets outside strings,
 // one byte at a time.
 func frameEnd(s string) int {

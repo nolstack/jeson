@@ -108,7 +108,9 @@ func (dec *Decoder) Decode(v any) error {
 	if dec.std != nil || dec.useNumber || dec.disallowUnknown {
 		return dec.rebase(dec.handover().Decode(v))
 	}
-	dec.hint = &streamHints[typeSlot((*eface)(unsafe.Pointer(&v)).typ)]
+	slot := typeSlot((*eface)(unsafe.Pointer(&v)).typ)
+	dec.hint = &streamHints[slot]
+	skims := &streamSkims[slot]
 	for {
 		d := decoder{s: unsafe.String(unsafe.SliceData(dec.buf), len(dec.buf))}
 		start := d.ws(dec.scanp)
@@ -122,9 +124,32 @@ func (dec *Decoder) Decode(v any) error {
 				// Values of this type have been about this long before.
 				// Until this one is, it is neither decoded early, which
 				// would fail, nor checked over while it arrives.
+				// The exception is a type whose values held a long member
+				// to skip: one early attempt finds where it starts.
 				if usual := int(dec.hint.Load()); len(dec.buf)-start < usual && dec.rerr == nil {
-					f.tried = true
+					f.tried = skims.Load() == skimNo
 					f.usual = usual + usual/8 + 64
+				}
+			}
+
+			// A member being skipped is checked as it arrives, each byte
+			// once, and remembered so that decoding steps over it.
+			if f.skimming {
+				end, state, err := d.scanNested(start+f.skimPos, f.skimState)
+				switch {
+				case err == nil:
+					f.skimming, f.skimEnd = false, end-start
+					f.off = f.skimEnd
+					f.check = max(f.check, f.usual, 2*(len(dec.buf)-start))
+				case err == errShort && state.phase == scanStuck:
+					// Too deep to pick up again; the frame goes over it.
+					f.skimming = false
+				case err == errShort && dec.rerr == nil:
+					f.skimPos, f.skimState = end-start, state
+					dec.refill()
+					continue
+				default:
+					return dec.rebase(dec.handover().Decode(v))
 				}
 			}
 
@@ -163,9 +188,33 @@ func (dec *Decoder) Decode(v any) error {
 			// is known to be complete, it was read once. If it does not,
 			// the scan below finds out whether the value is cut off,
 			// malformed, or just not something the fast path handles.
+			early := !f.tried
 			f.tried = true
-			if end, ok := decodeAt(dec.buf, start, v); ok &&
-				(end < len(dec.buf) || dec.rerr == io.EOF || !needsLookahead(dec.buf[start])) {
+			memoAt, memoEnd := 0, 0
+			if f.skimEnd != 0 {
+				memoAt, memoEnd = start+f.skimAt, start+f.skimEnd
+			}
+			end, ok, shortAt := decodeAt(dec.buf, start, v, memoAt, memoEnd)
+			if !ok && early {
+				// The input ended inside a member that is only skipped:
+				// from here on that member is checked as it arrives.
+				begun := false
+				if shortAt > start && dec.rerr == nil && f.off <= shortAt-start && !f.advance(d.s[:shortAt], start) {
+					at := shortAt - start
+					f.skimming, f.skimAt, f.skimPos, f.skimState = true, at, at, scanState{}
+					begun = true
+				}
+				// An attempt on only a few bytes says nothing either way.
+				if known := skims.Load(); begun && known != skimYes {
+					skims.Store(skimYes)
+				} else if !begun && known != skimNo && shortAt == 0 && len(dec.buf)-start >= 256 {
+					skims.Store(skimNo)
+				}
+				if begun {
+					continue
+				}
+			}
+			if ok && (end < len(dec.buf) || dec.rerr == io.EOF || !needsLookahead(dec.buf[start])) {
 				dec.scanp = end
 				f.active = false
 				// Remember the size: up at once, down gradually.
@@ -206,6 +255,16 @@ func (dec *Decoder) Decode(v any) error {
 // streams have been.
 var streamHints [256]atomic.Uint32
 
+// streamSkims remembers, per target type, whether the last value that arrived
+// in pieces had the input end inside a member the type has no field for:
+// zero while that is not known yet.
+var streamSkims [256]atomic.Uint32
+
+const (
+	skimYes = 1
+	skimNo  = 2
+)
+
 // frame follows one object or array that arrives over several reads.
 type frame struct {
 	origin int64 // stream offset where the value starts
@@ -217,6 +276,15 @@ type frame struct {
 	esc    bool // the last byte scanned was a backslash inside a string
 	check  int  // buffered size at which to validate next
 	usual  int  // how long values of this type have been, if this one is still shorter
+
+	// A member the target has no field for, checked as it arrives: skimAt
+	// and skimEnd are its bounds, the latter set once it is complete, and
+	// skimPos and skimState where the check stands. All are offsets from the
+	// start of the value.
+	skimming        bool
+	skimAt, skimEnd int
+	skimPos         int
+	skimState       scanState
 }
 
 // advance scans the bytes of the value at s[start:] that it has not seen yet,
@@ -335,15 +403,24 @@ func quoteOrBackslash(s string, i int) int {
 // decodeAt decodes the value starting at data[start] into v and returns the
 // index after it. It reports false for anything the decoder does not handle
 // itself, in which case v may have been partly written.
-func decodeAt(data []byte, start int, v any) (int, bool) {
+//
+// memoAt and memoEnd, if memoEnd is not zero, bound a member that was already
+// found valid and is stepped over. shortAt, if not zero, is where a member to
+// skip starts that the input ended in, and negative if decoding failed for a
+// reason other than the input ending.
+func decodeAt(data []byte, start int, v any, memoAt, memoEnd int) (end int, ok bool, shortAt int) {
 	e := (*eface)(unsafe.Pointer(&v))
 	root := lookup(e.typ, v)
 	if root == nil || e.data == nil {
-		return 0, false
+		return 0, false, 0
 	}
-	d := decoder{s: unsafe.String(unsafe.SliceData(data), len(data))}
+	d := decoder{s: unsafe.String(unsafe.SliceData(data), len(data)), memoAt: memoAt, memoEnd: memoEnd}
 	end, err := d.value(root, e.data, start)
-	return end, err == nil
+	if err != nil && err != errShort {
+		// Not a matter of more input.
+		return end, false, -1
+	}
+	return end, err == nil, d.shortAt
 }
 
 // needsLookahead reports whether a top-level value starting with c is only

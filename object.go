@@ -54,7 +54,7 @@ func (d *decoder) object(n *node, p unsafe.Pointer, i int) (int, error) {
 			if e.field >= 0 {
 				i, err = d.field(&n.fields[e.field], p, i)
 			} else {
-				i, err = d.skip(i)
+				i, err = d.skipMember(i)
 			}
 			if err != nil {
 				return i, err
@@ -201,7 +201,7 @@ func (d *decoder) objectSlow(n *node, p unsafe.Pointer, sh *shape, k, i int) (in
 			next = idx + 1
 			i, err = d.field(&fields[idx], p, i)
 		} else {
-			i, err = d.skip(i)
+			i, err = d.skipMember(i)
 		}
 		if err != nil {
 			return i, err

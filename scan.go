@@ -216,20 +216,57 @@ const nestedInline = 64
 // skipNested validates the object or array starting at s[i] in one loop, with
 // a bit per open container instead of a call per value.
 func (d *decoder) skipNested(i int) (int, error) {
+	end, _, err := d.scanNested(i, scanState{})
+	return end, err
+}
+
+// scanState is where a scan of a nested value stands between two tokens, so
+// that a scan cut short by the end of the input can go on once there is more.
+type scanState struct {
+	kinds uint64 // open containers, innermost in bit 0, set for objects
+	depth int
+	phase uint8
+}
+
+// What a scan expects next at the position it stopped at.
+const (
+	scanValue = iota // a value
+	scanAfter        // a comma or the closing bracket
+	scanKey          // an object key
+	scanColon        // the colon after a key
+	scanStuck        // not resumable: nested deeper than nestedInline
+)
+
+// scanNested is skipNested started from state at. When it returns errShort,
+// the position and state returned say where to pick up again: always between
+// two tokens, so a token cut in half is read again from its start.
+func (d *decoder) scanNested(i int, at scanState) (int, scanState, error) {
 	s := d.s
 	var (
-		kinds uint64 // open containers, innermost in bit 0, set for objects
-		depth int
-		c     = s[i]
-		st    int // where the string being read starts
+		kinds = at.kinds
+		depth = at.depth
+		c     byte
+		st    int // where the token being read starts
 		err   error
 	)
+	switch at.phase {
+	case scanAfter:
+		goto after
+	case scanKey:
+		goto key
+	case scanColon:
+		goto colon
+	}
+	if i >= len(s) {
+		return i, scanState{kinds, depth, scanValue}, errShort
+	}
+	c = s[i]
 
 value:
+	st = i
 	switch {
 	case c == '"':
 		// Most strings here are short: settle those with one word.
-		st = i
 		if i+9 <= len(s) {
 			w := load64(s, i+1)
 			if m := stringMask(w); m != 0 {
@@ -245,7 +282,7 @@ value:
 			}
 		}
 		if i, err = d.skipString(i + 1); err != nil {
-			return i, err
+			goto cut
 		}
 		if d.escape {
 			d.rewrite(st, i)
@@ -262,95 +299,104 @@ value:
 			break
 		}
 		if i, err = d.skipNumber(i); err != nil {
-			return i, err
+			goto cut
+		}
+		if i >= len(s) {
+			// More digits may follow.
+			err = errShort
+			goto cut
 		}
 	case c == '{':
 		if depth == nestedInline {
 			if d.copying {
-				return i, errBail
+				return i, scanState{}, errBail
 			}
 			d.depth += nestedInline
 			i, err = d.skipObject(i + 1)
 			d.depth -= nestedInline
 			if err != nil {
-				return i, err
+				return i, scanState{phase: scanStuck}, err
 			}
 			break
 		}
-		kinds, depth = kinds<<1|1, depth+1
 		if i++; i < len(s) && s[i] <= ' ' {
 			i = d.gap(i)
 		}
 		if i >= len(s) {
-			return i, errShort
+			err = errShort
+			goto cut
 		}
 		if s[i] != '}' {
+			kinds, depth = kinds<<1|1, depth+1
 			goto key
 		}
-		kinds, depth = kinds>>1, depth-1
 		i++
 	case c == '[':
 		if depth == nestedInline {
 			if d.copying {
-				return i, errBail
+				return i, scanState{}, errBail
 			}
 			d.depth += nestedInline
 			i, err = d.skipArray(i + 1)
 			d.depth -= nestedInline
 			if err != nil {
-				return i, err
+				return i, scanState{phase: scanStuck}, err
 			}
 			break
 		}
-		kinds, depth = kinds<<1, depth+1
 		if i++; i < len(s) && s[i] <= ' ' {
 			i = d.gap(i)
 		}
 		if i >= len(s) {
-			return i, errShort
+			err = errShort
+			goto cut
 		}
 		if s[i] != ']' {
+			kinds, depth = kinds<<1, depth+1
 			c = s[i]
 			goto value
 		}
-		kinds, depth = kinds>>1, depth-1
 		i++
 	case c == '-' || c-'0' <= 9:
 		if i, err = d.skipNumber(i); err != nil {
-			return i, err
+			goto cut
+		}
+		if i >= len(s) {
+			err = errShort
+			goto cut
 		}
 	case c == 't':
 		if i+4 <= len(s) && s[i:i+4] == "true" {
 			i += 4
 		} else if i, err = d.literal(i, "true"); err != nil {
-			return i, err
+			goto cut
 		}
 	case c == 'f':
 		if i+5 <= len(s) && s[i:i+5] == "false" {
 			i += 5
 		} else if i, err = d.literal(i, "false"); err != nil {
-			return i, err
+			goto cut
 		}
 	case c == 'n':
 		if i+4 <= len(s) && s[i:i+4] == "null" {
 			i += 4
 		} else if i, err = d.literal(i, "null"); err != nil {
-			return i, err
+			goto cut
 		}
 	default:
-		return i, errBail
+		return i, scanState{}, errBail
 	}
 
 after:
 	// A value has just ended at i.
 	if depth == 0 {
-		return i, nil
+		return i, scanState{}, nil
 	}
 	if i < len(s) && s[i] <= ' ' {
 		i = d.gap(i)
 	}
 	if i >= len(s) {
-		return i, errShort
+		return i, scanState{kinds, depth, scanAfter}, errShort
 	}
 	c = s[i]
 	if kinds&1 != 0 {
@@ -365,7 +411,7 @@ after:
 			i++
 			goto after
 		}
-		return i, errBail
+		return i, scanState{}, errBail
 	}
 	switch c {
 	case ',':
@@ -373,7 +419,7 @@ after:
 			i = d.gap(i)
 		}
 		if i >= len(s) {
-			return i, errShort
+			return i, scanState{kinds, depth, scanValue}, errShort
 		}
 		c = s[i]
 		goto value
@@ -382,15 +428,23 @@ after:
 		i++
 		goto after
 	}
-	return i, errBail
+	return i, scanState{}, errBail
+
+cut:
+	// A value failed. If the input ended inside it, it is read again from
+	// its start, st, when the scan is resumed.
+	if err == errShort {
+		i = st
+	}
+	return i, scanState{kinds, depth, scanValue}, err
 
 key:
 	// An object key is expected at i.
 	if i >= len(s) {
-		return i, errShort
+		return i, scanState{kinds, depth, scanKey}, errShort
 	}
 	if s[i] != '"' {
-		return i, errBail
+		return i, scanState{}, errBail
 	}
 	st = i
 	if i+9 <= len(s) {
@@ -406,7 +460,10 @@ key:
 		}
 	}
 	if i, err = d.skipString(i + 1); err != nil {
-		return i, err
+		if err == errShort {
+			i = st
+		}
+		return i, scanState{kinds, depth, scanKey}, err
 	}
 	if d.escape {
 		d.rewrite(st, i)
@@ -416,16 +473,16 @@ colon:
 		i = d.gap(i)
 	}
 	if i >= len(s) {
-		return i, errShort
+		return i, scanState{kinds, depth, scanColon}, errShort
 	}
 	if s[i] != ':' {
-		return i, errBail
+		return i, scanState{}, errBail
 	}
 	if i++; i < len(s) && s[i] <= ' ' {
 		i = d.gap(i)
 	}
 	if i >= len(s) {
-		return i, errShort
+		return i, scanState{kinds, depth, scanValue}, errShort
 	}
 	c = s[i]
 	goto value
