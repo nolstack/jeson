@@ -63,11 +63,18 @@ func (d *decoder) spaces(i int) int {
 	return i
 }
 
-// indent skips the whitespace that starts a line, eight spaces at a time
-// while it is indentation.
+// indent skips the whitespace that starts a line: each word read counts the
+// spaces at its start, so indentation takes a step per eight columns.
 func (d *decoder) indent(i int) int {
 	s := d.s
-	for i+8 <= len(s) && load64(s, i) == lsb*' ' {
+	for i+8 <= len(s) {
+		if m := load64(s, i) ^ lsb*' '; m != 0 {
+			i += bits.TrailingZeros64(m) >> 3
+			if s[i] > ' ' {
+				return i
+			}
+			break
+		}
 		i += 8
 	}
 	return d.spaces(i)
