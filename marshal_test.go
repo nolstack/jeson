@@ -871,3 +871,40 @@ func TestMarshalLists(t *testing.T) {
 	c.Next = &last{ID: 2, Next: c}
 	checkMarshal(t, c)
 }
+
+// TestMarshalFlatRecords covers lists of small records, which take a lighter
+// path than other structs, next to records that look alike but may not.
+func TestMarshalFlatRecords(t *testing.T) {
+	type inner struct{ X int8 }
+	type flat struct {
+		A int
+		B string `json:"b"`
+		C bool
+		D uint16
+		E int64 `json:"<e&>"`
+		inner
+	}
+	type notFlat struct {
+		A int
+		F float64
+		S string `json:"s,omitempty"`
+		Q int    `json:",string"`
+		L string `json:"a_key_longer_than_sixteen"`
+	}
+	type single struct{ Name string }
+	var fs []flat
+	var nfs []notFlat
+	var ps []*single
+	for i := range 40 {
+		fs = append(fs, flat{A: -i * 7919, B: strings.Repeat("<é\"", i%4), C: i%2 == 0, D: uint16(i * 977), E: int64(i) << 40, inner: inner{int8(-i)}})
+		nfs = append(nfs, notFlat{A: i, F: float64(i) / 3, S: strings.Repeat("s", i%2), Q: i, L: "x"})
+		if i%5 == 0 {
+			ps = append(ps, nil)
+		} else {
+			ps = append(ps, &single{Name: strings.Repeat("n", i)})
+		}
+	}
+	for _, v := range []any{fs, nfs, ps, &fs, [3]flat{}, []flat{}, map[string][]flat{"k": fs}, struct{ L []*single }{ps}} {
+		checkMarshal(t, v)
+	}
+}

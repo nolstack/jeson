@@ -57,6 +57,10 @@ type enode struct {
 	// plainPtr: a pointer to a struct, neither with marshaling methods.
 	plainPtr bool
 
+	// flat: a struct whose fields are all strings, integers or booleans
+	// with short keys and no options, which encoder.flatStruct writes.
+	flat bool
+
 	elem     *enode
 	elemSize uintptr
 	length   int
@@ -295,6 +299,15 @@ func ecompileStruct(t reflect.Type, n *enode) {
 		}
 		n.fields = append(n.fields, f)
 		n.hot = append(n.hot, h)
+	}
+	n.flat = len(n.hot) > 0
+	for _, h := range n.hot {
+		switch {
+		case h.slow, h.klen[0] == 0, h.klen[1] == 0:
+			n.flat = false
+		case h.fast != eString && h.fast != eInt && h.fast != eUint && h.fast != eBool:
+			n.flat = false
+		}
 	}
 	if wide {
 		// Longer keys are kept beside the hot fields, one slot per field.

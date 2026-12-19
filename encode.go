@@ -597,6 +597,12 @@ func (e *encoder) list(b []byte, n *enode, data unsafe.Pointer, length int, addr
 				}
 			}
 		case eStruct:
+			if elem.flat {
+				for k := range length {
+					b = e.flatStruct(append(b, ','), elem, unsafe.Add(data, uintptr(k)*size))
+				}
+				break
+			}
 			var ok bool
 			for k := range length {
 				b = append(b, ',')
@@ -618,6 +624,10 @@ func (e *encoder) list(b []byte, n *enode, data unsafe.Pointer, length int, addr
 					continue
 				}
 				b = append(b, ',')
+				if target.flat {
+					b = e.flatStruct(b, target, ptr)
+					continue
+				}
 				if b, ok = e.structure(b, target, ptr, true); !ok {
 					return b, false
 				}
@@ -820,6 +830,42 @@ fields:
 		e.depth--
 	}
 	return b, true
+}
+
+// flatStruct writes a struct marked flat: every field a string, integer or
+// boolean under a key of up to 16 bytes, with nothing to check first. Its
+// loop has none of the cases structure deals with, so a list of small
+// records costs little per element. Indented output does not come here.
+func (e *encoder) flatStruct(b []byte, n *enode, p unsafe.Pointer) []byte {
+	html := e.html
+	variant := 0
+	if html {
+		variant = 1
+	}
+	open := len(b)
+	for i := range n.hot {
+		h := &n.hot[i]
+		fp := unsafe.Add(p, uintptr(h.offset))
+		at := len(b)
+		if cap(b)-at < 16 {
+			b = slices.Grow(b, 16)
+		}
+		b = b[:at+16]
+		*(*[16]byte)(b[at:]) = h.key[variant]
+		b = b[:at+int(h.klen[variant])]
+		switch h.fast {
+		case eString:
+			b = appendStringTail(b, *(*string)(fp), html)
+		case eInt:
+			b = appendInt(b, readInt(fp, h.size))
+		case eUint:
+			b = appendUint(b, readUint(fp, h.size))
+		default:
+			b = appendBool(b, *(*bool)(fp))
+		}
+	}
+	b[open] = '{'
+	return append(b, '}')
 }
 
 // isEmpty implements omitempty: false, zero numbers, nil pointers and
