@@ -40,13 +40,36 @@ func load64(s string, i int) uint64 {
 }
 
 func (d *decoder) ws(i int) int {
+	// Compact input has no whitespace here, which costs one compare and no
+	// call.
+	if i < len(d.s) && d.s[i] <= ' ' {
+		return d.spaces(i)
+	}
+	return i
+}
+
+// spaces skips whitespace starting at s[i].
+func (d *decoder) spaces(i int) int {
 	s := d.s
 	// Every whitespace byte is at most ' ', which settles the usual next
 	// byte, a quote or a bracket, with one compare.
 	for i < len(s) && s[i] <= ' ' && isSpace[s[i]] {
+		if s[i] == '\n' {
+			return d.indent(i + 1)
+		}
 		i++
 	}
 	return i
+}
+
+// indent skips the whitespace that starts a line, eight spaces at a time
+// while it is indentation.
+func (d *decoder) indent(i int) int {
+	s := d.s
+	for i+8 <= len(s) && load64(s, i) == lsb*' ' {
+		i += 8
+	}
+	return d.spaces(i)
 }
 
 var isSpace = [256]bool{' ': true, '\n': true, '\t': true, '\r': true}
@@ -196,7 +219,7 @@ func (d *decoder) rewrite(st, end int) {
 }
 
 // needsRewrite reports whether lit may contain '<', '>' or '&' (for html) or
-// a non-ASCII byte (for seps, which is after U+2028 and U+2029).
+// the lead byte of U+2028 and U+2029 (for seps).
 func needsRewrite(lit string, html, seps bool) bool {
 	i := 0
 	for ; i+8 <= len(lit); i += 8 {
@@ -208,7 +231,10 @@ func needsRewrite(lit string, html, seps bool) bool {
 			m = (lg-lsb)&^lg | (amp-lsb)&^amp
 		}
 		if seps {
-			m |= w
+			// U+2028 and U+2029 begin with 0xE2; other text outside
+			// ASCII needs no rewrite.
+			e2 := w ^ (lsb * 0xE2)
+			m |= (e2 - lsb) &^ e2
 		}
 		if m&msb != 0 {
 			return true
@@ -216,7 +242,7 @@ func needsRewrite(lit string, html, seps bool) bool {
 	}
 	for ; i < len(lit); i++ {
 		c := lit[i]
-		if html && (c == '<' || c == '>' || c == '&') || seps && c >= 0x80 {
+		if html && (c == '<' || c == '>' || c == '&') || seps && c == 0xE2 {
 			return true
 		}
 	}

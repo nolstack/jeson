@@ -492,21 +492,48 @@ func spaceOrQuote(s string, i int) int {
 // appendRawString appends a string literal that is already valid JSON,
 // escaping only what html and separators ask for.
 func appendRawString(dst []byte, lit string, html, separators bool) []byte {
-	start := 0
-	for i := 0; i < len(lit); i++ {
+	start, i := 0, 0
+	for i < len(lit) {
+		// Stretches with nothing to look at go a word at a time.
+		for i+8 <= len(lit) {
+			w := load64(lit, i)
+			bs := w ^ (lsb * '\\')
+			m := (bs - lsb) &^ bs
+			if html {
+				lg := (w | lsb*0x02) ^ (lsb * '>')
+				amp := w ^ (lsb * '&')
+				m |= (lg-lsb)&^lg | (amp-lsb)&^amp
+			}
+			if separators {
+				e2 := w ^ (lsb * 0xE2)
+				m |= (e2 - lsb) &^ e2
+			}
+			if m &= msb; m != 0 {
+				i += bits.TrailingZeros64(m) >> 3
+				break
+			}
+			i += 8
+		}
+		if i >= len(lit) {
+			break
+		}
 		c := lit[i]
 		switch {
 		case c == '\\':
-			i++
+			// The escaped character is never one to rewrite.
+			i += 2
 		case html && (c == '<' || c == '>' || c == '&'):
 			dst = append(dst, lit[start:i]...)
 			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
-			start = i + 1
+			i++
+			start = i
 		case separators && c == 0xE2 && i+2 < len(lit) && lit[i+1] == 0x80 && lit[i+2]&^1 == 0xA8:
 			dst = append(dst, lit[start:i]...)
 			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[lit[i+2]&0xF])
-			start = i + 3
-			i += 2
+			i += 3
+			start = i
+		default:
+			i++
 		}
 	}
 	return append(dst, lit[start:]...)
