@@ -754,6 +754,16 @@ fields:
 			if b, ok = e.structure(b, n.fields[i].node, fp, faddr); !ok {
 				return b, false
 			}
+		case eAny:
+			// An empty interface is often nil: that is written here.
+			if (*eface)(fp).typ == nil {
+				b = append(b, "null"...)
+				continue
+			}
+			var ok bool
+			if b, ok = e.nested(b, *(*any)(fp)); !ok {
+				return b, false
+			}
 		case ePtrStruct:
 			ptr := *(*unsafe.Pointer)(fp)
 			if ptr == nil {

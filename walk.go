@@ -70,19 +70,15 @@ value:
 			j = digitsEnd(s, j)
 		}
 		if j < n && (s[j] == '.' || s[j]|0x20 == 'e') {
-			var d decoder
-			d.s = s
 			var err error
-			if j, err = d.skipNumber(i); err != nil {
+			if j, err = numberEnd(s, i); err != nil {
 				return false
 			}
 		}
 		i = j
 	case c == '-' || c == '0':
-		var d decoder
-		d.s = s
 		var err error
-		if i, err = d.skipNumber(i); err != nil {
+		if i, err = numberEnd(s, i); err != nil {
 			return false
 		}
 	case c == 't':

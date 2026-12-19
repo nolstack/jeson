@@ -19,7 +19,13 @@ var errShort = errors.New("jeson: input ends early")
 // fail classifies a failure at index i: past the end means the input stopped
 // early, anything else means the byte there is wrong.
 func (d *decoder) fail(i int) error {
-	if i >= len(d.s) {
+	return shortAt(d.s, i)
+}
+
+// shortAt is errShort if i is past the end of s, where more input might have
+// made the value valid, and errBail otherwise.
+func shortAt(s string, i int) error {
+	if i >= len(s) {
 		return errShort
 	}
 	return errBail
@@ -639,7 +645,12 @@ func (d *decoder) skipString(i int) (int, error) {
 }
 
 func (d *decoder) skipNumber(i int) (int, error) {
-	s := d.s
+	return numberEnd(d.s, i)
+}
+
+// numberEnd validates the number starting at s[i] and returns the index after
+// it. Input that ends where the number could still go on is short.
+func numberEnd(s string, i int) (int, error) {
 	if s[i] == '-' {
 		i++
 	}
@@ -657,7 +668,7 @@ func (d *decoder) skipNumber(i int) (int, error) {
 	if i < len(s) && s[i] == '.' {
 		end := digitsEnd(s, i+1)
 		if end == i+1 {
-			return end, d.fail(end)
+			return end, shortAt(s, end)
 		}
 		i = end
 	}
@@ -668,7 +679,7 @@ func (d *decoder) skipNumber(i int) (int, error) {
 		}
 		end := digitsEnd(s, i)
 		if end == i {
-			return end, d.fail(end)
+			return end, shortAt(s, end)
 		}
 		i = end
 	}

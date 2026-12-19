@@ -271,7 +271,7 @@ func ecompileStruct(t reflect.Type, n *enode) {
 		// Plain scalars are written inline by the struct loop.
 		if !f.node.methods && !f.quoted {
 			switch f.node.kind {
-			case eString, eInt, eUint, eBool, eFloat64, eStruct, eSlice:
+			case eString, eInt, eUint, eBool, eFloat64, eStruct, eSlice, eAny:
 				h.fast, h.size = f.node.kind, f.node.size
 			}
 			// Decided from the type: in a recursive type the pointer's
