@@ -2,6 +2,7 @@ package jeson
 
 import (
 	"encoding"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -18,7 +19,7 @@ func (d *decoder) any(i int) (any, int, error) {
 			return nil, end, err
 		}
 		if raw {
-			out = strings.Clone(out)
+			out = d.keep(out)
 		}
 		return out, end, nil
 	case c == '{':
@@ -39,10 +40,30 @@ func (d *decoder) any(i int) (any, int, error) {
 		}
 	case c == '-' || c-'0' <= 9:
 		if f, end, ok := d.number(i, 64); ok {
-			return f, end, nil
+			return d.boxFloat(f), end, nil
 		}
 	}
 	return nil, i, errBail
+}
+
+// boxFloat returns f in an interface. Converting a float64 to an interface
+// allocates eight bytes for each value; here the values share arrays of up to
+// 256 instead, one allocation for many numbers. An interface cannot change
+// the value it holds, so sharing is safe; an array is freed once none of its
+// values is referenced.
+func (d *decoder) boxFloat(f float64) any {
+	if math.Float64bits(f) == 0 {
+		// Zero needs no memory of its own.
+		return f
+	}
+	if len(d.floats) == cap(d.floats) {
+		d.floats = make([]float64, 0, min(max(2*cap(d.floats), 16), 256))
+	}
+	d.floats = append(d.floats, f)
+	var v any
+	e := (*eface)(unsafe.Pointer(&v))
+	e.typ, e.data = typFloat64, unsafe.Pointer(&d.floats[len(d.floats)-1])
+	return v
 }
 
 // anyNewObject decodes an object whose brace is at s[i-1] into a new map,
@@ -297,7 +318,7 @@ func (d *decoder) mapStrStr(p unsafe.Pointer, i int) (int, error) {
 				return end, err
 			}
 			if raw {
-				out = strings.Clone(out)
+				out = d.keep(out)
 			}
 			m[key] = out
 			i = end

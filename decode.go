@@ -51,7 +51,38 @@ type decoder struct {
 	// inside it. See decoder.object.
 	memoAt, memoEnd int
 	shortAt         int
+
+	// floats is where numbers decoded into interfaces are kept; see
+	// boxFloat. strs is where short strings are copied; see keep.
+	floats []float64
+	strs   []byte
 }
+
+// keep returns a copy of a string read from the input. Short strings are
+// copied into shared arrays of up to 8 KiB, one allocation for many of them,
+// rather than one allocation each. A string keeps the array it is in alive,
+// so the arrays stay small and long strings get memory of their own.
+func (d *decoder) keep(s string) string {
+	n := len(s)
+	if n == 0 {
+		return ""
+	}
+	if n > keepMax {
+		return strings.Clone(s)
+	}
+	if cap(d.strs)-len(d.strs) < n {
+		// The memory is not cleared: only bytes copied in are ever seen.
+		d.strs = outputBuffer(min(max(2*cap(d.strs), 1024), keepArray))
+	}
+	at := len(d.strs)
+	d.strs = append(d.strs, s...)
+	return unsafe.String(&d.strs[at], n)
+}
+
+const (
+	keepMax   = 512     // longest string copied into a shared array
+	keepArray = 8 << 10 // largest shared array
+)
 
 // value decodes the JSON value starting at s[i] into p. i must already be past
 // any whitespace.
@@ -518,7 +549,7 @@ func (d *decoder) str(p unsafe.Pointer, i int) (int, error) {
 		return end, err
 	}
 	if raw {
-		out = strings.Clone(out)
+		out = d.keep(out)
 	}
 	*(*string)(p) = out
 	return end, nil

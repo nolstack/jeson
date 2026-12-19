@@ -995,3 +995,77 @@ func TestProductFloat(t *testing.T) {
 	}
 	t.Logf("%d of %d values left undecided", undecided, total)
 }
+
+// TestInterfaceFloats checks numbers decoded into interfaces, which share
+// arrays: every value must survive collections and later decoding, and keep
+// its sign, zero included.
+func TestInterfaceFloats(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("[")
+	for i := range 2000 {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, "%g", float64(i)*1.25-700)
+	}
+	sb.WriteString(",-0,0,0.0,-0.0,1e300,-5e-324]")
+	in := []byte(sb.String())
+	var want, got []any
+	if err := json.Unmarshal(in, &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := jeson.Unmarshal(in, &got); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 3 {
+		runtime.GC()
+		var other []any
+		if err := jeson.Unmarshal([]byte(strings.ReplaceAll(sb.String(), "1", "9")), &other); err != nil {
+			t.Fatal(err)
+		}
+		for i := range want {
+			w, g := want[i].(float64), got[i].(float64)
+			if math.Float64bits(w) != math.Float64bits(g) {
+				t.Fatalf("round %d, value %d: got %v, want %v", round, i, g, w)
+			}
+		}
+	}
+	var m map[string]any
+	if err := jeson.Unmarshal([]byte(`{"a":1.5,"b":[2.5,{"c":-0}],"d":3}`), &m); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(m) != "map[a:1.5 b:[2.5 map[c:-0]] d:3]" {
+		t.Fatalf("got %v", m)
+	}
+}
+
+// TestDecodedStringsIndependent checks that strings decoded into shared
+// arrays are copies: changing the input afterwards, or decoding more, leaves
+// them as they were.
+func TestDecodedStringsIndependent(t *testing.T) {
+	type rec struct {
+		A, B string
+		L    []string
+		M    map[string]string
+		X    any
+	}
+	in := []byte(`{"A":"first","B":"seécond \"q\"","L":["x","yy","` + strings.Repeat("z", 700) + `"],"M":{"k":"v"},"X":["s",{"t":"u"}]}`)
+	var got rec
+	if err := jeson.Unmarshal(in, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("%#v", got)
+	for i := range in {
+		if in[i] >= 'a' && in[i] <= 'z' {
+			in[i] = 'Q'
+		}
+	}
+	for range 50 {
+		var other rec
+		jeson.Unmarshal([]byte(`{"A":"AAAAAAAAAAAA","L":["BBBBBBBB","CCCCCCCC"]}`), &other)
+	}
+	runtime.GC()
+	if now := fmt.Sprintf("%#v", got); now != want {
+		t.Fatalf("decoded strings changed:\nwas %s\nnow %s", want, now)
+	}
+}

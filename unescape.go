@@ -137,7 +137,7 @@ func (d *decoder) unescape(start, j int, seen uint64) (string, int, error) {
 	if seen&msb != 0 && !utf8.Valid(buf) {
 		return toValidUTF8(unsafe.String(unsafe.SliceData(buf), len(buf))), j + 1, nil
 	}
-	return string(buf), j + 1, nil
+	return d.keep(unsafe.String(unsafe.SliceData(buf), len(buf))), j + 1, nil
 }
 
 // hexFault tells a \u escape cut off by the end of the input, whose digits
