@@ -432,6 +432,7 @@ func decodeAt(data []byte, start int, v any, memoAt, memoEnd int) (end int, ok b
 	}
 	d := decoder{s: unsafe.String(unsafe.SliceData(data), len(data)), memoAt: memoAt, memoEnd: memoEnd}
 	end, err := d.value(root, e.data, start)
+	d.release()
 	if err != nil && err != errShort {
 		// Not a matter of more input.
 		return end, false, -1

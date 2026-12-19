@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
 )
@@ -29,10 +28,10 @@ type decoder struct {
 	depth  int
 	arrays [4]int // last []any length seen per depth, as a capacity guess
 
-	// scratch is where escaped strings are unescaped, from the second one in
-	// an input on; see unescape.
+	// scratch is where escaped strings are unescaped, taken from a pool on
+	// first use; box is what it came out of the pool in. See unescape.
 	scratch []byte
-	escaped bool
+	box     *[]byte
 
 	// When copying is set, the validating scan also copies the input to out
 	// without the whitespace between tokens: from is where the part not yet
@@ -503,7 +502,7 @@ func (d *decoder) text(i int) (out string, end int, raw bool, err error) {
 		return "", j, false, errBail
 	}
 	if s[j] != '"' {
-		out, end, err = d.unescape(i, j)
+		out, end, err = d.unescape(i, j, seen)
 		return out, end, false, err
 	}
 	if seen&msb != 0 && !utf8.ValidString(s[i:j]) {
@@ -534,100 +533,6 @@ func toValidUTF8(s string) string {
 		s = s[size:]
 	}
 	return string(b)
-}
-
-// unescape decodes a string that starts at start and has its first escape or
-// control byte at j.
-func (d *decoder) unescape(start, j int) (string, int, error) {
-	// The first escaped string of an input is measured and then written
-	// into a buffer of exactly its size: two scans, one allocation. If more
-	// follow, a scratch buffer pays for itself: one scan each, validating on
-	// the way, then a copy of the right size.
-	if !d.escaped {
-		d.escaped = true
-		return d.unescapeExact(start, j)
-	}
-	s := d.s
-	if d.scratch == nil {
-		d.scratch = make([]byte, 0, 256)
-	}
-	// The scratch buffer never grows: a string that does not fit it is a
-	// long one, better measured and written once.
-	first := j
-	if j-start > cap(d.scratch)-8 {
-		return d.unescapeExact(start, first)
-	}
-	buf := append(d.scratch[:0], s[start:j]...)
-	for {
-		if j >= len(s) {
-			return "", j, errShort
-		}
-		c := s[j]
-		if c == '"' {
-			break
-		}
-		if c < 0x20 {
-			return "", j, errBail
-		}
-		if c != '\\' {
-			k, _ := d.strEnd(j)
-			if k-j > cap(buf)-len(buf)-8 {
-				return d.unescapeExact(start, first)
-			}
-			buf = append(buf, s[j:k]...)
-			j = k
-			continue
-		}
-		if cap(buf)-len(buf) < 8 {
-			return d.unescapeExact(start, first)
-		}
-		if j++; j >= len(s) {
-			return "", j, errShort
-		}
-		switch s[j] {
-		case '"', '\\', '/':
-			buf = append(buf, s[j])
-		case 'b':
-			buf = append(buf, '\b')
-		case 'f':
-			buf = append(buf, '\f')
-		case 'n':
-			buf = append(buf, '\n')
-		case 'r':
-			buf = append(buf, '\r')
-		case 't':
-			buf = append(buf, '\t')
-		case 'u':
-			r, ok := hex4(s, j+1)
-			if !ok {
-				return "", j, errBail
-			}
-			j += 5
-			if utf16.IsSurrogate(r) {
-				low, ok := rune(0), false
-				if strings.HasPrefix(s[j:], `\u`) {
-					low, ok = hex4(s, j+2)
-				}
-				if pair := utf16.DecodeRune(r, low); ok && pair != utf8.RuneError {
-					r = pair
-					j += 6
-				} else {
-					r = utf8.RuneError
-				}
-			}
-			buf = utf8.AppendRune(buf, r)
-			continue
-		default:
-			return "", j, errBail
-		}
-		j++
-	}
-	d.scratch = buf
-
-	if !utf8.Valid(buf) {
-		return toValidUTF8(unsafe.String(unsafe.SliceData(buf), len(buf))), j + 1, nil
-	}
-	return string(buf), j + 1, nil
 }
 
 // digits reads an unsigned decimal integer, rejecting leading zeros, fractions,

@@ -23,7 +23,9 @@ func Unmarshal(data []byte, v any) error {
 	e := (*eface)(unsafe.Pointer(&v))
 	if root := lookup(e.typ, v); root != nil && e.data != nil {
 		d := decoder{s: unsafe.String(unsafe.SliceData(data), len(data))}
-		if i, err := d.value(root, e.data, d.ws(0)); err == nil && d.ws(i) == len(d.s) {
+		i, err := d.value(root, e.data, d.ws(0))
+		d.release()
+		if err == nil && d.ws(i) == len(d.s) {
 			return nil
 		}
 	}

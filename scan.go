@@ -488,6 +488,32 @@ cut:
 
 key:
 	// An object key is expected at i.
+	if i+16 <= len(s) {
+		// One word holds the opening quote and, for a key of up to six
+		// bytes, the key and its closing quote; the colon and the first
+		// byte of the value follow within the window checked above.
+		w := load64(s, i)
+		if byte(w) == '"' {
+			// Shifting leaves a zero top byte, which marks as a control
+			// byte; only the lowest mark is used.
+			body := w >> 8
+			if m := stringMask(body); m != 0 {
+				k := bits.TrailingZeros64(m) >> 3
+				if k < 7 && byte(w>>(8*(k+1))) == '"' {
+					if escape && escapeMask(body, html, seps)&(1<<(8*k)-1) != 0 {
+						d.rewrite(i, i+k+2)
+					}
+					st, i = i, i+k+2
+					if s[i] == ':' && s[i+1] > ' ' {
+						i++
+						c = s[i]
+						goto value
+					}
+					goto colon
+				}
+			}
+		}
+	}
 	if i >= len(s) {
 		return i, scanState{kinds, depth, scanKey}, errShort
 	}
