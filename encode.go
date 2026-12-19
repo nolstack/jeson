@@ -275,6 +275,11 @@ func (e *encoder) iface(b []byte, v any) ([]byte, bool) {
 		// The map is read straight out of the interface.
 		return e.mapWordsAt(b, n, unsafe.Pointer(&ef.data))
 	}
+	if n.kind == eMap && !n.methods {
+		// A map is pointer-shaped too: reflect reads it from the interface
+		// itself, with no word to hold it in.
+		return e.mapValue(b, n, reflect.ValueOf(v))
+	}
 	w := new(unsafe.Pointer)
 	*w = ef.data
 	return e.value(b, n, unsafe.Pointer(w), false, false)
@@ -1199,7 +1204,11 @@ type mapScratch struct {
 
 // mapReflect encodes any other map type with its keys sorted as strings.
 func (e *encoder) mapReflect(b []byte, n *enode, p unsafe.Pointer) ([]byte, bool) {
-	mv := reflect.NewAt(n.rtype, p).Elem()
+	return e.mapValue(b, n, reflect.NewAt(n.rtype, p).Elem())
+}
+
+// mapValue encodes the map mv through reflect.
+func (e *encoder) mapValue(b []byte, n *enode, mv reflect.Value) ([]byte, bool) {
 	if mv.IsNil() {
 		return append(b, "null"...), true
 	}
