@@ -835,3 +835,39 @@ func mustMarshalIndent(t *testing.T, v any) []byte {
 	}
 	return out
 }
+
+// TestMarshalLists covers structs whose last field points to the next one,
+// which the encoder follows without a call per node: lists of many lengths,
+// with the link last or not, up to and past the nesting limit, and a cycle.
+func TestMarshalLists(t *testing.T) {
+	type last struct {
+		ID   int
+		Name string `json:"name,omitempty"`
+		Next *last
+	}
+	type first struct {
+		Next *first
+		ID   int
+	}
+	type tagged struct {
+		ID   int     `json:"id"`
+		Next *tagged `json:"next,omitempty"`
+	}
+	for _, n := range []int{0, 1, 2, 3, 100, 999, 1000, 1001, 1500} {
+		var l *last
+		var f *first
+		var g *tagged
+		for i := n; i > 0; i-- {
+			l = &last{ID: i, Name: strings.Repeat("<n>", i%3), Next: l}
+			f = &first{Next: f, ID: i}
+			g = &tagged{ID: i, Next: g}
+		}
+		checkMarshal(t, l)
+		checkMarshal(t, f)
+		checkMarshal(t, g)
+		checkMarshal(t, []any{l, map[string]any{"l": l}})
+	}
+	c := &last{ID: 1}
+	c.Next = &last{ID: 2, Next: c}
+	checkMarshal(t, c)
+}

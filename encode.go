@@ -657,11 +657,15 @@ func (e *encoder) structure(b []byte, n *enode, p unsafe.Pointer, addr bool) ([]
 	if html {
 		variant = 1
 	}
+	pretty := e.pretty
+	// tail counts the structs entered through the last field of the one
+	// before: their closing braces are all written at the end.
+	tail := 0
+again:
 	// Every key is written with a leading comma; the first one is turned into
 	// the opening brace afterwards.
 	open := len(b)
 	hot := n.hot
-	pretty := e.pretty
 	e.level++
 fields:
 	for i := range hot {
@@ -770,6 +774,18 @@ fields:
 				b = append(b, "null"...)
 				continue
 			}
+			if i == len(hot)-1 && !pretty {
+				// The last field, as the link of a list usually is:
+				// encoded by this same loop rather than a call per node.
+				b[open] = '{'
+				e.level--
+				if e.depth++; e.depth > maxEncodeDepth {
+					return b, false
+				}
+				tail++
+				n, p, addr = n.fields[i].node.elem, ptr, true
+				goto again
+			}
 			var ok bool
 			if b, ok = e.structure(b, n.fields[i].node.elem, ptr, true); !ok {
 				return b, false
@@ -794,10 +810,16 @@ fields:
 	e.depth--
 	e.level--
 	if len(b) == open {
-		return append(b, '{', '}'), true
+		b = append(b, '{', '}')
+	} else {
+		b[open] = '{'
+		b = e.closer(b, '}')
 	}
-	b[open] = '{'
-	return e.closer(b, '}'), true
+	for ; tail > 0; tail-- {
+		b = append(b, '}')
+		e.depth--
+	}
+	return b, true
 }
 
 // isEmpty implements omitempty: false, zero numbers, nil pointers and
