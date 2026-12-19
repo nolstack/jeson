@@ -35,15 +35,15 @@ func load64(s string, i int) uint64 {
 
 func (d *decoder) ws(i int) int {
 	s := d.s
-	for i < len(s) {
-		c := s[i]
-		if c != ' ' && c != '\n' && c != '\t' && c != '\r' {
-			break
-		}
+	// Every whitespace byte is at most ' ', which settles the usual next
+	// byte, a quote or a bracket, with one compare.
+	for i < len(s) && s[i] <= ' ' && isSpace[s[i]] {
 		i++
 	}
 	return i
 }
+
+var isSpace = [256]bool{' ': true, '\n': true, '\t': true, '\r': true}
 
 // strEnd returns the index of the first quote, backslash or control byte at or
 // after i, or len(s) if there is none. The second result has its high bits set
@@ -548,6 +548,13 @@ colon:
 		c = s[i]
 		goto value
 	}
+	// Indented input has one space after the colon. A copy has to leave
+	// it out, which the general steps below take care of.
+	if !copying && i+2 < len(s) && s[i] == ':' && s[i+1] == ' ' && s[i+2] > ' ' {
+		i += 2
+		c = s[i]
+		goto value
+	}
 	if i < len(s) && s[i] <= ' ' {
 		if copying {
 			i = d.flushGap(i)
@@ -582,8 +589,20 @@ func (d *decoder) skipString(i int) (int, error) {
 		// Escapes often come several in a row; only a plain byte after one
 		// is worth a scan for the next.
 		if i >= len(s) || s[i] != '\\' {
-			i, _ = d.strEnd(i)
+			// To the next quote, backslash or control byte, a word at a
+			// time; unlike strEnd it need not note non-ASCII bytes.
+			for i+8 <= len(s) {
+				if m := stringMask(load64(s, i)); m != 0 {
+					i += bits.TrailingZeros64(m) >> 3
+					goto stop
+				}
+				i += 8
+			}
+			for i < len(s) && s[i] != '"' && s[i] != '\\' && s[i] >= 0x20 {
+				i++
+			}
 		}
+	stop:
 		if i >= len(s) {
 			return i, errShort
 		}
