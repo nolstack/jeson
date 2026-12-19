@@ -343,13 +343,15 @@ func (d *decoder) mapReflect(n *node, p unsafe.Pointer, i int) (int, error) {
 		d.depth--
 		return i + 1, nil
 	}
-	slot := reflect.New(n.rtype.Elem())
+	// One slot each for the key and the value serves every entry: setting
+	// a map entry copies both into the map.
+	slot, kslot := reflect.New(n.rtype.Elem()), reflect.New(n.rtype.Key())
 	for {
 		key, end, err := d.key(i)
 		if err != nil {
 			return end, err
 		}
-		kv, ok := n.mapKey(key)
+		kv, ok := n.mapKey(key, kslot)
 		if !ok {
 			return i, errBail
 		}
@@ -375,17 +377,16 @@ func (d *decoder) mapReflect(n *node, p unsafe.Pointer, i int) (int, error) {
 	}
 }
 
-func (n *node) mapKey(key string) (reflect.Value, bool) {
-	kt := n.rtype.Key()
+func (n *node) mapKey(key string, slot reflect.Value) (reflect.Value, bool) {
+	kv := slot.Elem()
 	switch n.keyKind {
 	case keyText:
-		kv := reflect.New(kt)
-		if kv.Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(key)) != nil {
+		kv.SetZero()
+		if slot.Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(key)) != nil {
 			return kv, false
 		}
-		return kv.Elem(), true
+		return kv, true
 	case keyInt:
-		kv := reflect.New(kt).Elem()
 		v, err := strconv.ParseInt(key, 10, 64)
 		if err != nil || kv.OverflowInt(v) {
 			return kv, false
@@ -393,7 +394,6 @@ func (n *node) mapKey(key string) (reflect.Value, bool) {
 		kv.SetInt(v)
 		return kv, true
 	case keyUint:
-		kv := reflect.New(kt).Elem()
 		v, err := strconv.ParseUint(key, 10, 64)
 		if err != nil || kv.OverflowUint(v) {
 			return kv, false
@@ -401,7 +401,6 @@ func (n *node) mapKey(key string) (reflect.Value, bool) {
 		kv.SetUint(v)
 		return kv, true
 	}
-	kv := reflect.New(kt).Elem()
 	kv.SetString(key)
 	return kv, true
 }
