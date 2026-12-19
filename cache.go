@@ -1,7 +1,7 @@
 package jeson
 
 import (
-	"slices"
+	"encoding/binary"
 	"sync/atomic"
 	"unsafe"
 )
@@ -44,47 +44,65 @@ const digitPairs = "00010203040506070809" +
 	"80818283848586878889" +
 	"90919293949596979899"
 
-// appendUint appends u in decimal. One- and two-digit numbers are written
-// directly; longer ones are built two digits at a time from the right.
+// appendUint appends u in decimal. Up to four digits are written directly.
+// Longer numbers are cut into blocks of eight and four digits whose divisions
+// do not depend on one another, and every full block of eight is written with
+// one eight-byte store.
 func appendUint(b []byte, u uint64) []byte {
+	switch {
+	case u < 10000:
+		return appendUpTo4(b, u)
+	case u < 1e8:
+		return appendUpTo8(b, u)
+	case u < 1e16:
+		hi := u / 1e8
+		return appendEight(appendUpTo8(b, hi), u-hi*1e8)
+	}
+	top := u / 1e16
+	rest := u - top*1e16
+	mid := rest / 1e8
+	return appendEight(appendEight(appendUpTo4(b, top), mid), rest-mid*1e8)
+}
+
+// appendUpTo4 appends u, below 10000.
+func appendUpTo4(b []byte, u uint64) []byte {
 	if u < 10 {
 		return append(b, byte('0'+u))
 	}
 	if u < 100 {
 		return append(b, digitPairs[u*2], digitPairs[u*2+1])
 	}
+	q := u / 100
+	r := (u - q*100) * 2
+	if q < 10 {
+		return append(b, byte('0'+q), digitPairs[r], digitPairs[r+1])
+	}
+	return append(b, digitPairs[q*2], digitPairs[q*2+1], digitPairs[r], digitPairs[r+1])
+}
+
+// appendUpTo8 appends u, below 1e8.
+func appendUpTo8(b []byte, u uint64) []byte {
 	if u < 10000 {
-		// Three or four digits: the two pairs, the first without its
-		// leading zero.
-		q := u / 100
-		r := (u - q*100) * 2
-		if q < 10 {
-			return append(b, byte('0'+q), digitPairs[r], digitPairs[r+1])
-		}
-		return append(b, digitPairs[q*2], digitPairs[q*2+1], digitPairs[r], digitPairs[r+1])
+		return appendUpTo4(b, u)
 	}
-	// The digits are written in place, from the right, once their number
-	// is known.
-	n := decimalLen(u)
-	at := len(b)
-	if cap(b)-at < n {
-		b = slices.Grow(b, n)
-	}
-	b = b[:at+n]
-	i := at + n
-	for u >= 100 {
-		q := u / 100
-		r := (u - q*100) * 2
-		i -= 2
-		b[i], b[i+1] = digitPairs[r], digitPairs[r+1]
-		u = q
-	}
-	if u >= 10 {
-		b[i-2], b[i-1] = digitPairs[u*2], digitPairs[u*2+1]
-	} else {
-		b[i-1] = byte('0' + u)
-	}
-	return b
+	hi := u / 10000
+	w := fourDigits(u - hi*10000)
+	return binary.LittleEndian.AppendUint32(appendUpTo4(b, hi), uint32(w))
+}
+
+// appendEight appends u, below 1e8, as exactly eight digits.
+func appendEight(b []byte, u uint64) []byte {
+	hi := u / 10000
+	return binary.LittleEndian.AppendUint64(b, fourDigits(hi)|fourDigits(u-hi*10000)<<32)
+}
+
+// fourDigits returns u, below 10000, as four ASCII digits in the low bytes of
+// a word, the first digit lowest.
+func fourDigits(u uint64) uint64 {
+	q := u / 100
+	r := u - q*100
+	return uint64(digitPairs[q*2]) | uint64(digitPairs[q*2+1])<<8 |
+		uint64(digitPairs[r*2])<<16 | uint64(digitPairs[r*2+1])<<24
 }
 
 func appendInt(b []byte, v int64) []byte {
