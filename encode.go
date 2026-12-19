@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -392,6 +393,8 @@ func (e *encoder) value(b []byte, n *enode, p unsafe.Pointer, addr, quoted bool)
 			return append(b, "null"...), true
 		}
 		return e.embed(b, raw)
+	case eTime:
+		return appendTime(b, (*time.Time)(p))
 	case eUnsupported:
 		return b, false
 	}
@@ -1482,3 +1485,28 @@ var itabLayoutOK = func() bool {
 	got := *(*unsafe.Pointer)(unsafe.Add(in.tab, unsafe.Sizeof(uintptr(0))))
 	return got == (*eface)(unsafe.Pointer(&want)).typ
 }()
+
+var timeType = reflect.TypeFor[time.Time]()
+
+// appendTime writes t as time.Time.MarshalJSON does, without the slice that
+// method allocates: RFC 3339 with nanoseconds, quoted. The method refuses a
+// year that is not four digits and a zone offset of 24 hours or more; those
+// are reported false here, for encoding/json to produce the error.
+func appendTime(b []byte, t *time.Time) ([]byte, bool) {
+	at := len(b)
+	b = append(b, '"')
+	b = t.AppendFormat(b, time.RFC3339Nano)
+	s := b[at+1:]
+	if len(s) < 5 || s[4] != '-' {
+		return b[:at], false
+	}
+	if last := s[len(s)-1]; last != 'Z' {
+		// The offset ends the text as +hh:mm; a digit before the sign
+		// means it ran longer.
+		off := s[len(s)-6:]
+		if off[0] >= '0' && off[0] <= '9' || (off[1]-'0')*10+(off[2]-'0') >= 24 {
+			return b[:at], false
+		}
+	}
+	return append(b, '"'), true
+}

@@ -1069,3 +1069,45 @@ func TestDecodedStringsIndependent(t *testing.T) {
 		t.Fatalf("decoded strings changed:\nwas %s\nnow %s", want, now)
 	}
 }
+
+// TestMarshalTime compares times with encoding/json, including the values
+// time.Time.MarshalJSON refuses.
+func TestMarshalTime(t *testing.T) {
+	type rec struct {
+		T  time.Time
+		P  *time.Time
+		O  time.Time `json:",omitempty"`
+		S  []time.Time
+		M  map[string]time.Time
+		Ts time.Time `json:",string"`
+	}
+	east := time.FixedZone("", 7*3600+30*60)
+	west := time.FixedZone("", -(23*3600 + 59*60))
+	now := time.Date(2026, 12, 20, 13, 4, 5, 123456789, east)
+	times := []time.Time{
+		{}, now, now.UTC(), now.In(west), now.Truncate(time.Second),
+		time.Date(1, 1, 1, 0, 0, 0, 1000, time.UTC),
+		time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC),
+		time.Unix(1e9, 5e5).In(time.Local),
+	}
+	for _, tm := range times {
+		v := rec{T: tm, P: &tm, O: tm, S: []time.Time{tm, tm}, M: map[string]time.Time{"k": tm}, Ts: tm}
+		want, werr := json.Marshal(v)
+		got, gerr := jeson.Marshal(v)
+		if (werr != nil) != (gerr != nil) || string(got) != string(want) {
+			t.Fatalf("%v:\ngot  %s %v\nwant %s %v", tm, got, gerr, want, werr)
+		}
+	}
+	for _, bad := range []time.Time{
+		time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2000, 1, 1, 0, 0, 0, 0, time.FixedZone("", 24*3600)),
+		time.Date(2000, 1, 1, 0, 0, 0, 0, time.FixedZone("", -25*3600)),
+	} {
+		_, werr := json.Marshal(rec{T: bad})
+		_, gerr := jeson.Marshal(rec{T: bad})
+		if werr == nil || gerr == nil {
+			t.Fatalf("%v: errors %v and %v", bad, werr, gerr)
+		}
+	}
+}

@@ -32,6 +32,7 @@ const (
 	eAny
 	eIface
 	eRaw
+	eTime
 	eUnsupported
 
 	// ePtrStruct is only a field shortcut: a pointer to a struct that has
@@ -155,6 +156,11 @@ func ecompile(t reflect.Type) *enode {
 	if t == rawMessageType {
 		// Its MarshalJSON returns the bytes as they are; skip the call.
 		n.kind = eRaw
+		return n
+	}
+	if t == timeType {
+		// Written straight into the output; see appendTime.
+		n.kind = eTime
 		return n
 	}
 	if t.Kind() != reflect.Interface {
