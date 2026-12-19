@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/nolstack/jeson"
 )
@@ -95,6 +96,17 @@ func describeErr(err error) string {
 	out := fmt.Sprintf("%T %v", err, err)
 	var se *json.SyntaxError
 	if errors.As(err, &se) {
+		// Since Go 1.25 or so, encoding/json names an unexpected non-ASCII
+		// character by its first byte when the rest has not been read yet,
+		// and by the whole character, one offset later, when it has: the
+		// same stream gives either, depending on where reads end. jeson
+		// reads ahead of where encoding/json would, so only the kind of
+		// character is compared.
+		if msg, ok := strings.CutPrefix(se.Error(), "invalid character '"); ok && msg != "" &&
+			(msg[0] >= utf8.RuneSelf || len(msg) > 2 && strings.HasPrefix(msg, `\x`) && msg[2] >= '8') {
+			_, rest, _ := strings.Cut(msg, "' ")
+			return fmt.Sprintf("%T invalid character <non-ASCII> %s", err, rest)
+		}
 		out += fmt.Sprintf(" @%d", se.Offset)
 	}
 	var te *json.UnmarshalTypeError
