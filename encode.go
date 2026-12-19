@@ -596,6 +596,29 @@ func (e *encoder) list(b []byte, n *enode, data unsafe.Pointer, length int, addr
 					return b, false
 				}
 			}
+		case eArray:
+			// Fixed-size groups of floats, such as coordinate pairs, are
+			// written here instead of a call per group.
+			inner := elem.elem
+			if inner.kind != eFloat64 || inner.methods || elem.length == 0 {
+				open = -1
+				break
+			}
+			var ok bool
+			for k := range length {
+				fs := unsafe.Slice((*float64)(unsafe.Add(data, uintptr(k)*size)), elem.length)
+				for j, f := range fs {
+					if j == 0 {
+						b = append(b, ',', '[')
+					} else {
+						b = append(b, ',')
+					}
+					if b, ok = appendFloat(b, f, 64); !ok {
+						return b, false
+					}
+				}
+				b = append(b, ']')
+			}
 		case eStruct:
 			if elem.flat {
 				for k := range length {

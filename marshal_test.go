@@ -908,3 +908,27 @@ func TestMarshalFlatRecords(t *testing.T) {
 		checkMarshal(t, v)
 	}
 }
+
+// TestMarshalFloatGroups covers slices of small float arrays, which have a
+// loop of their own.
+func TestMarshalFloatGroups(t *testing.T) {
+	type geo struct {
+		Coordinates [][][2]float64 `json:"coordinates"`
+		Triples     [][3]float64
+		Empty       [][0]float64
+		One         [][1]float64
+		Named       []myPair
+	}
+	g := geo{
+		Coordinates: [][][2]float64{{{-65.61361699999998, 43.42027300000001}, {-65.566101, 43.508331000000055}}, {}},
+		Triples:     [][3]float64{{1, 2.5, -3e-7}, {1e21, 0, 5e-324}},
+		Empty:       [][0]float64{{}, {}},
+		One:         [][1]float64{{0.1}},
+		Named:       []myPair{{1, 2}},
+	}
+	checkMarshal(t, g)
+	checkMarshal(t, [][2]float64{{math.NaN(), 1}})
+	checkMarshal(t, [][2]float64{})
+}
+
+type myPair [2]float64

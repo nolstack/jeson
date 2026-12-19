@@ -112,24 +112,25 @@ func appendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
 }
 
 // readsBack compares c*2^s with the 128-bit number hi:lo. It returns 1 if they
-// differ by less than reach, -1 if by exactly reach, and 0 otherwise.
+// differ by less than reach, -1 if by exactly reach, and 0 otherwise. The
+// difference is taken in 128 bits; when it is near enough to matter, its high
+// word is all zeros or, for a negative difference, all ones.
 func readsBack(c, hi, lo uint64, s int, reach uint64) int {
-	ch, cl := c>>(64-s), c<<s
-	var dh, dl, borrow uint64
-	if ch > hi || ch == hi && cl >= lo {
-		dl, borrow = bits.Sub64(cl, lo, 0)
-		dh, _ = bits.Sub64(ch, hi, borrow)
-	} else {
-		dl, borrow = bits.Sub64(lo, cl, 0)
-		dh, _ = bits.Sub64(hi, ch, borrow)
+	dl, borrow := bits.Sub64(lo, c<<s, 0)
+	dh, _ := bits.Sub64(hi, c>>(64-s), borrow)
+	if dh != 0 {
+		if dh != ^uint64(0) || dl == 0 {
+			return 0
+		}
+		dl = -dl
 	}
-	switch {
-	case dh != 0 || dl > reach:
-		return 0
-	case dl == reach:
+	if dl < reach {
+		return 1
+	}
+	if dl == reach {
 		return -1
 	}
-	return 1
+	return 0
 }
 
 // b2u is 1 for true and 0 for false, without a branch.
