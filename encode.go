@@ -1115,22 +1115,17 @@ func mapWordsSmall[W any](e *encoder, b []byte, n *enode, m map[string]W) ([]byt
 		vals  [smallMap]W
 		order [smallMap]sortKey
 	)
-	count, shared := 0, -1
+	// With this few entries the first eight bytes of each key settle the
+	// order nearly always; the prefix they share is not worth finding.
+	count := 0
 	for k, v := range m {
 		if count == smallMap {
 			// Only a map written to while it is encoded gets here.
 			return b, false
 		}
-		if shared < 0 {
-			shared = len(k)
-		} else {
-			shared = commonPrefix(keys[0], k, shared)
-		}
 		keys[count], vals[count] = k, v
+		order[count] = sortKey{keyPrefix(k), int32(count)}
 		count++
-	}
-	for i := range count {
-		order[i] = sortKey{keyPrefix(keys[i][shared:]), int32(i)}
 	}
 	sortOrder(order[:count], func(x, y int32) int { return strings.Compare(keys[x], keys[y]) })
 
