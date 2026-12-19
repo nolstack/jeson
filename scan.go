@@ -1,6 +1,7 @@
 package jeson
 
 import (
+	"encoding/binary"
 	"errors"
 	"math/bits"
 	"strings"
@@ -200,7 +201,17 @@ func (d *decoder) gap(i int) int {
 }
 
 func (d *decoder) flushGap(i int) int {
-	d.out = append(d.out, d.s[d.from:i]...)
+	// In indented input the stretches between gaps are mostly short: up
+	// to sixteen bytes are stored as two words, without a copy call.
+	if n, out := i-d.from, d.out; n <= 16 && d.from+16 <= len(d.s) && cap(out)-len(out) >= 16 {
+		at := len(out)
+		out = out[:at+16]
+		binary.LittleEndian.PutUint64(out[at:], load64(d.s, d.from))
+		binary.LittleEndian.PutUint64(out[at+8:], load64(d.s, d.from+8))
+		d.out = out[:at+n]
+	} else {
+		d.out = append(d.out, d.s[d.from:i]...)
+	}
 	i = d.ws(i)
 	d.from = i
 	return i
@@ -209,12 +220,15 @@ func (d *decoder) flushGap(i int) int {
 // rewrite replaces the string literal s[st:end] in the copy by an escaped one
 // if it holds anything the copy has to escape.
 func (d *decoder) rewrite(st, end int) {
-	lit := d.s[st:end]
-	if !needsRewrite(lit, d.html, d.seps) {
-		return
+	if needsRewrite(d.s[st:end], d.html, d.seps) {
+		d.rewriteMarked(st, end)
 	}
+}
+
+// rewriteMarked is rewrite for a literal known to hold something to escape.
+func (d *decoder) rewriteMarked(st, end int) {
 	d.out = append(d.out, d.s[d.from:st]...)
-	d.out = appendRawString(d.out, lit, d.html, d.seps)
+	d.out = appendRawString(d.out, d.s[st:end], d.html, d.seps)
 	d.from = end
 }
 
@@ -323,11 +337,18 @@ value:
 				}
 			}
 		}
-		if i, err = d.skipString(i + 1); err != nil {
-			goto cut
-		}
 		if escape {
-			d.rewrite(st, i)
+			// One scan both checks the string and finds what the copy
+			// has to escape.
+			var dirty bool
+			if i, dirty, err = d.skipStringMarked(i + 1); err != nil {
+				goto cut
+			}
+			if dirty {
+				d.rewriteMarked(st, i)
+			}
+		} else if i, err = d.skipString(i + 1); err != nil {
+			goto cut
 		}
 	case c-'1' <= 8:
 		// A plain integer is scanned in place; anything more goes through
@@ -565,14 +586,22 @@ key:
 			}
 		}
 	}
-	if i, err = d.skipString(i + 1); err != nil {
+	if escape {
+		var dirty bool
+		if i, dirty, err = d.skipStringMarked(i + 1); err != nil {
+			if err == errShort {
+				i = st
+			}
+			return i, scanState{kinds, depth, scanKey}, err
+		}
+		if dirty {
+			d.rewriteMarked(st, i)
+		}
+	} else if i, err = d.skipString(i + 1); err != nil {
 		if err == errShort {
 			i = st
 		}
 		return i, scanState{kinds, depth, scanKey}, err
-	}
-	if escape {
-		d.rewrite(st, i)
 	}
 colon:
 	if i+1 < len(s) && s[i] == ':' && s[i+1] > ' ' {
@@ -666,6 +695,74 @@ func (d *decoder) skipString(i int) (int, error) {
 			i += 6
 		default:
 			return i, errBail
+		}
+	}
+}
+
+// skipStringMarked is skipString for a copy that escapes: it also reports
+// whether the string holds '<', '>' or '&' (with html) or the lead byte of
+// U+2028 and U+2029 (with seps), so that the string need not be read again
+// to find out.
+func (d *decoder) skipStringMarked(i int) (int, bool, error) {
+	s := d.s
+	html, seps := d.html, d.seps
+	dirty := false
+	for {
+		if i >= len(s) || s[i] != '\\' {
+			for i+8 <= len(s) {
+				w := load64(s, i)
+				m := stringMask(w)
+				if html {
+					lg := (w | lsb*0x02) ^ (lsb * '>')
+					amp := w ^ (lsb * '&')
+					m |= ((lg - lsb) &^ lg) | ((amp - lsb) &^ amp)
+				}
+				if seps {
+					e2 := w ^ (lsb * 0xE2)
+					m |= (e2 - lsb) &^ e2
+				}
+				if m &= msb; m != 0 {
+					i += bits.TrailingZeros64(m) >> 3
+					goto stop
+				}
+				i += 8
+			}
+			for i < len(s) {
+				c := s[i]
+				if c == '"' || c == '\\' || c < 0x20 || html && (c == '<' || c == '>' || c == '&') || seps && c == 0xE2 {
+					break
+				}
+				i++
+			}
+		}
+	stop:
+		if i >= len(s) {
+			return i, dirty, errShort
+		}
+		switch c := s[i]; {
+		case c == '"':
+			return i + 1, dirty, nil
+		case c < 0x20:
+			return i, dirty, errBail
+		case c != '\\':
+			// A byte to escape; the scan goes on past it.
+			dirty = true
+			i++
+			continue
+		}
+		if i+1 >= len(s) {
+			return i, dirty, errShort
+		}
+		switch s[i+1] {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			i += 2
+		case 'u':
+			if _, ok := hex4(s, i+2); !ok {
+				return i, dirty, hexFault(s, i+2)
+			}
+			i += 6
+		default:
+			return i, dirty, errBail
 		}
 	}
 }
