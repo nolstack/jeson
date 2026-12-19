@@ -839,11 +839,11 @@ func (e *encoder) mapStrAny(b []byte, m map[string]any) ([]byte, bool) {
 	}
 	s := e.space()
 	start, first := len(s.pairs), len(s.order)
-	shared := -1
+	shared := sharedStart(len(m))
 	for k, v := range m {
 		if shared < 0 {
 			shared = len(k)
-		} else {
+		} else if shared > 0 {
 			shared = commonPrefix(s.pairs[start].key, k, shared)
 		}
 		s.pairs = append(s.pairs, anyPair{k, v})
@@ -881,6 +881,16 @@ func (e *encoder) mapStrAny(b []byte, m map[string]any) ([]byte, bool) {
 type sortKey struct {
 	prefix uint64
 	idx    int32
+}
+
+// sharedStart is where the search for the prefix all keys share begins: not
+// at all for a map of at most smallMap entries, whose first eight key bytes
+// nearly always settle the order by themselves.
+func sharedStart(entries int) int {
+	if entries <= smallMap {
+		return 0
+	}
+	return -1
 }
 
 func commonPrefix(a, b string, limit int) int {
@@ -996,11 +1006,11 @@ func (e *encoder) mapStrStr(b []byte, m map[string]string) []byte {
 	// Keys and values go on the scratch stack as alternating strings.
 	s := e.space()
 	start, first := len(s.keys), len(s.order)
-	shared := -1
+	shared := sharedStart(len(m))
 	for k, v := range m {
 		if shared < 0 {
 			shared = len(k)
-		} else {
+		} else if shared > 0 {
 			shared = commonPrefix(s.keys[start], k, shared)
 		}
 		s.keys = append(s.keys, k, v)
@@ -1056,11 +1066,11 @@ func mapWords[W any](e *encoder, b []byte, n *enode, m map[string]W) ([]byte, bo
 	width := int(unsafe.Sizeof(zero) / unsafe.Sizeof(uintptr(0)))
 	s := e.space()
 	start, first, base := len(s.keys), len(s.order), len(s.words)
-	shared := -1
+	shared := sharedStart(len(m))
 	for k, v := range m {
 		if shared < 0 {
 			shared = len(k)
-		} else {
+		} else if shared > 0 {
 			shared = commonPrefix(s.keys[start], k, shared)
 		}
 		s.keys = append(s.keys, k)
@@ -1290,9 +1300,14 @@ func (e *encoder) mapEntries(b []byte, n *enode, mv reflect.Value, ms *mapScratc
 
 	s := e.space()
 	first := len(s.order)
-	shared := len(names[0])
-	for _, name := range names[1:] {
-		shared = commonPrefix(names[0], name, shared)
+	shared := 0
+	if len(names) > smallMap {
+		shared = len(names[0])
+		for _, name := range names[1:] {
+			if shared = commonPrefix(names[0], name, shared); shared == 0 {
+				break
+			}
+		}
 	}
 	for i, name := range names {
 		s.order = append(s.order, sortKey{keyPrefix(name[shared:]), int32(i)})
