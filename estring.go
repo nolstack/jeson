@@ -419,6 +419,9 @@ func appendCompact(dst, src []byte, html, separators bool) ([]byte, bool) {
 	// that needs escaping, so input that is already compact is copied in
 	// one piece.
 	s := unsafe.String(unsafe.SliceData(src), len(src))
+	if len(s) > 1 && (s[0] == '{' || s[0] == '[') && walkCompact(s, html, separators) {
+		return append(dst, src...), true
+	}
 	d := decoder{s: s, copying: true, escape: html || separators, html: html, seps: separators, out: dst}
 	if start := d.ws(0); start < len(s) && (s[start] == '{' || s[start] == '[') {
 		d.from = start

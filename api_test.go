@@ -64,3 +64,54 @@ func FuzzByteHelpers(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, data []byte) { checkBytes(t, data) })
 }
+
+// checkWalk holds the compact-input check to what it promises: whenever it
+// says yes, the input is valid, already compact, and has nothing the chosen
+// escaping would change.
+func checkWalk(t testing.TB, in string) {
+	t.Helper()
+	for _, f := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
+		if !jeson.WalkCompact(in, f[0], f[1]) {
+			continue
+		}
+		if !json.Valid([]byte(in)) {
+			t.Fatalf("html=%v seps=%v accepted invalid %q", f[0], f[1], in)
+		}
+		var out bytes.Buffer
+		if err := json.Compact(&out, []byte(in)); err != nil || out.String() != in {
+			t.Fatalf("html=%v seps=%v accepted %q, which compacts to %q", f[0], f[1], in, out.String())
+		}
+		if f[0] && strings.ContainsAny(in, "<>&") || f[1] && (strings.Contains(in, " ") || strings.Contains(in, " ")) {
+			t.Fatalf("html=%v seps=%v accepted %q, which needs escaping", f[0], f[1], in)
+		}
+	}
+}
+
+func TestWalkCompact(t *testing.T) {
+	for _, in := range inputs {
+		checkWalk(t, in)
+	}
+	long := strings.Repeat(`{"id":123456,"name":"alice \"x\" é","t":["a","b"],"s":-12.5e3,"ok":true,"n":{"x":1,"y":null}},`, 9)
+	for _, in := range []string{
+		"[" + long + "0]", `{"a":"<"}`, `{"a":" "}`, "{\"a\":\"\xe2\x80\xa8\"}", "{\"a\":\"\xe2\x80\xa9x\"}",
+		`{"a":1}x`, `{"a":1}}`, `[1,]`, `{"a":1,}`, `{"a"1}`, `[01]`, `[1.]`, `["\q"]`, `["\u12g4"]`, `{"a":tru}`,
+		strings.Repeat("[", 64) + strings.Repeat("]", 64), strings.Repeat("[", 65) + strings.Repeat("]", 65),
+		`[{"a":[{"b":[]}],"c":{}}]`, `{"":""}`, "[\"\x01\"]", "[\"\xff\"]",
+	} {
+		checkWalk(t, in)
+	}
+	if !jeson.WalkCompact("["+long+"0]", true, true) {
+		t.Error("compact input with escapes in strings was not accepted")
+	}
+}
+
+func FuzzWalkCompact(f *testing.F) {
+	for _, in := range inputs {
+		if len(in) < 300 {
+			f.Add(in)
+		}
+	}
+	f.Fuzz(func(t *testing.T, in string) {
+		checkWalk(t, in)
+	})
+}

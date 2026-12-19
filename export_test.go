@@ -27,3 +27,6 @@ func AppendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
 
 // EncodeFallbacks reports how many Marshal calls were answered by encoding/json.
 func EncodeFallbacks() int64 { return encodeFallbacks.Load() }
+
+// WalkCompact exposes the compact-input check for testing.
+func WalkCompact(s string, html, seps bool) bool { return walkCompact(s, html, seps) }
