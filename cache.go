@@ -92,8 +92,24 @@ func appendUpTo8(b []byte, u uint64) []byte {
 
 // appendEight appends u, below 1e8, as exactly eight digits.
 func appendEight(b []byte, u uint64) []byte {
+	return binary.LittleEndian.AppendUint64(b, eightDigits(u))
+}
+
+// eightDigits returns u, below 1e8, as eight ASCII digits in one word, the
+// first digit in the lowest byte. All digits are found at once: u is split
+// into two four-digit halves in 32-bit lanes, each lane into two two-digit
+// halves in 16-bit lanes, and each of those into two digits in bytes. Every
+// division is a multiply and a shift that is exact for the range its lane
+// holds: x/100 as x*5243>>19 for x below 43699, x/10 as x*103>>10 for x
+// below 179. No lane overflows into the next.
+func eightDigits(u uint64) uint64 {
 	hi := u / 10000
-	return binary.LittleEndian.AppendUint64(b, fourDigits(hi)|fourDigits(u-hi*10000)<<32)
+	v := hi | (u-hi*10000)<<32
+	q := (v * 5243 >> 19) & 0x0000007F_0000007F
+	v = q | (v-q*100)<<16
+	t := (v * 103 >> 10) & 0x000F000F_000F000F
+	v = t | (v-t*10)<<8
+	return v | 0x30303030_30303030
 }
 
 // fourDigits returns u, below 10000, as four ASCII digits in the low bytes of

@@ -576,11 +576,30 @@ func appendShortDecimal(dst []byte, f, abs float64) ([]byte, bool) {
 
 // appendScaled appends n with a decimal point before its last k digits.
 //
-// The digits are formatted as an integer on the stack and copied out around
-// the point, with zeros after it where n has no more than k digits.
+// The digits are laid out on the stack in blocks of eight, each block one
+// word store, and copied out around the point, with zeros after it where n
+// has no more than k digits. n is below 1e17.
 func appendScaled(dst []byte, neg bool, n uint64, k int) []byte {
 	var tmp [24]byte
-	digits := appendUint(tmp[:0], n)
+	var digits []byte
+	switch {
+	case n >= 1e16:
+		top := n / 1e16
+		rest := n - top*1e16
+		hi := rest / 1e8
+		tmp[7] = byte('0' + top)
+		binary.LittleEndian.PutUint64(tmp[8:], eightDigits(hi))
+		binary.LittleEndian.PutUint64(tmp[16:], eightDigits(rest-hi*1e8))
+		digits = tmp[7:24]
+	case n >= 1e8:
+		hi := n / 1e8
+		binary.LittleEndian.PutUint64(tmp[8:], eightDigits(hi))
+		binary.LittleEndian.PutUint64(tmp[16:], eightDigits(n-hi*1e8))
+		digits = tmp[24-decimalLen(n) : 24]
+	default:
+		binary.LittleEndian.PutUint64(tmp[16:], eightDigits(n))
+		digits = tmp[24-decimalLen(n) : 24]
+	}
 	if neg {
 		dst = append(dst, '-')
 	}

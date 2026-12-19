@@ -70,12 +70,10 @@ func appendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
 	// floats that get here need all seventeen, and if the nearest
 	// sixteen-digit decimal does not read back, no shorter one does.
 	q16, r := n17/10, n17%10
-	switch {
-	case r > 5 || r == 5 && rest != 0:
-		q16++
-	case r == 5:
+	if r == 5 && rest == 0 {
 		return dst, false
 	}
+	q16 += b2u(r >= 5)
 	switch readsBack(q16*10, hi, lo, s, reach) {
 	case 0:
 		// Seventeen.
@@ -92,12 +90,10 @@ func appendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
 
 	// Sixteen read back; fifteen or fewer may too.
 	q, r := n17/100, n17%100
-	switch {
-	case r > 50 || r == 50 && rest != 0:
-		q++
-	case r == 50:
+	if r == 50 && rest == 0 {
 		return dst, false
 	}
+	q += b2u(r >= 50)
 	switch readsBack(q*100, hi, lo, s, reach) {
 	case 0:
 		return appendScaled(dst, neg, q16, k-1), true
@@ -134,4 +130,13 @@ func readsBack(c, hi, lo uint64, s int, reach uint64) int {
 		return -1
 	}
 	return 1
+}
+
+// b2u is 1 for true and 0 for false, without a branch.
+func b2u(b bool) uint64 {
+	var u uint64
+	if b {
+		u = 1
+	}
+	return u
 }
