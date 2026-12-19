@@ -790,3 +790,48 @@ func FuzzMarshalScalars(f *testing.F) {
 		}{s, x, float32(x), i, x, map[string]any{s: x}, json.Number(s)})
 	})
 }
+
+// TestMarshalSpareCapacity checks that whatever capacity a Marshal result has
+// beyond its length reads as zeros: the output buffer is allocated without
+// being cleared, and nothing it held before may show.
+func TestMarshalSpareCapacity(t *testing.T) {
+	type doc struct {
+		S string
+		L []int
+	}
+	for round := range 200 {
+		n := (round * 7919) % 300
+		v := doc{S: strings.Repeat("x", n), L: make([]int, n%17)}
+		// Dirty some memory of about the same size first.
+		junk := make([]byte, 64+n*3)
+		for i := range junk {
+			junk[i] = 0xAA
+		}
+		runtime.KeepAlive(junk)
+		for _, out := range [][]byte{mustMarshal(t, v), mustMarshal(t, &v), mustMarshalIndent(t, v)} {
+			for i, c := range out[len(out):cap(out)] {
+				if c != 0 {
+					t.Fatalf("round %d: byte %d past the output is %#x", round, len(out)+i, c)
+				}
+			}
+		}
+	}
+}
+
+func mustMarshal(t *testing.T, v any) []byte {
+	t.Helper()
+	out, err := jeson.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func mustMarshalIndent(t *testing.T, v any) []byte {
+	t.Helper()
+	out, err := jeson.MarshalIndent(v, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}

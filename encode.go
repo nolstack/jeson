@@ -140,7 +140,7 @@ func Marshal(v any) ([]byte, error) {
 	}
 
 	e := encoder{html: true}
-	b := make([]byte, 0, last)
+	b := outputBuffer(last)
 	var ok bool
 	// A pointer to a plain struct, the usual argument, is recognised before
 	// anything else is tried.
@@ -164,6 +164,7 @@ func Marshal(v any) ([]byte, error) {
 	}
 	if len(b) == last && cap(b) <= 2*last+512 {
 		// As long as last time and in a buffer of the right size.
+		clear(b[len(b):cap(b)])
 		return b, nil
 	}
 	return fitOutput(b, hint, last), nil
@@ -182,7 +183,7 @@ func MarshalIndent(v any, prefix, indent string) ([]byte, error) {
 
 	e := encoder{html: true}
 	e.layout(prefix, indent)
-	b, ok := e.iface(make([]byte, 0, last), v)
+	b, ok := e.iface(outputBuffer(last), v)
 	e.release(ok)
 	if !ok {
 		encodeFallbacks.Add(1)
@@ -191,10 +192,20 @@ func MarshalIndent(v any, prefix, indent string) ([]byte, error) {
 	return fitOutput(b, hint, last), nil
 }
 
+// outputBuffer returns an empty slice with room for n bytes whose memory is
+// not cleared first: the encoder writes every byte it hands out.
+// strings.Builder.Grow allocates without clearing, and its first n bytes are
+// taken over here as a byte slice; the builder itself is dropped.
+func outputBuffer(n int) []byte {
+	var sb strings.Builder
+	sb.Grow(n)
+	sb.WriteByte(0)
+	return unsafe.Slice(unsafe.StringData(sb.String()), sb.Cap())[:0]
+}
+
 // fitOutput records the size of an output for next time and returns it,
 // trimmed if it turned out far roomier than needed.
 func fitOutput(b []byte, hint *atomic.Uint32, last int) []byte {
-
 	// Rise to a longer output at once, decay toward shorter ones.
 	n := len(b)
 	if n > last {
@@ -204,8 +215,11 @@ func fitOutput(b []byte, hint *atomic.Uint32, last int) []byte {
 	}
 	if cap(b) > 2*n+512 {
 		// Far too roomy to hand out; trim it.
-		b = append(make([]byte, 0, n), b...)
+		b = append(outputBuffer(n), b...)
 	}
+	// The buffer was not cleared when it was made; what lies past the
+	// output must not show what the memory held before.
+	clear(b[len(b):cap(b)])
 	return b
 }
 
