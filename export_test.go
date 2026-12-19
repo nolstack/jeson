@@ -22,7 +22,12 @@ func FrameEnd(s string, step int) int {
 
 // AppendShortest exposes the float formatter for testing against strconv.
 func AppendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
-	return appendShortest(dst, neg, abs)
+	f := abs
+	if neg {
+		f = -abs
+	}
+	out, ok, _ := appendShortest(dst, f, abs)
+	return out, ok
 }
 
 // EncodeFallbacks reports how many Marshal calls were answered by encoding/json.

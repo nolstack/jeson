@@ -32,6 +32,10 @@ type encoder struct {
 	pretty              bool
 	level               int
 	prefix, indent, pad string
+
+	// longFloats guesses whether the next float needs sixteen digits or
+	// more; see appendFloatGuess.
+	longFloats bool
 }
 
 // padStyle caches the pad for the prefix and indent used last.
@@ -233,7 +237,7 @@ func (e *encoder) iface(b []byte, v any) ([]byte, bool) {
 	case typString:
 		return appendString(b, *(*string)(ef.data), e.html), true
 	case typFloat64:
-		return appendFloat(b, *(*float64)(ef.data), 64)
+		return appendFloatGuess(b, *(*float64)(ef.data), 64, &e.longFloats)
 	case typBool:
 		return appendBool(b, *(*bool)(ef.data)), true
 	case typMapStrAny:
@@ -405,7 +409,7 @@ func (e *encoder) value(b []byte, n *enode, p unsafe.Pointer, addr, quoted bool)
 		b = appendUint(b, readUint(p, n.size))
 	case eFloat64:
 		var ok bool
-		if b, ok = appendFloat(b, *(*float64)(p), 64); !ok {
+		if b, ok = appendFloatGuess(b, *(*float64)(p), 64, &e.longFloats); !ok {
 			return b, false
 		}
 	case eFloat32:
@@ -592,7 +596,7 @@ func (e *encoder) list(b []byte, n *enode, data unsafe.Pointer, length int, addr
 			var ok bool
 			for _, f := range unsafe.Slice((*float64)(data), length) {
 				b = append(b, ',')
-				if b, ok = appendFloat(b, f, 64); !ok {
+				if b, ok = appendFloatGuess(b, f, 64, &e.longFloats); !ok {
 					return b, false
 				}
 			}
@@ -613,7 +617,7 @@ func (e *encoder) list(b []byte, n *enode, data unsafe.Pointer, length int, addr
 					} else {
 						b = append(b, ',')
 					}
-					if b, ok = appendFloat(b, f, 64); !ok {
+					if b, ok = appendFloatGuess(b, f, 64, &e.longFloats); !ok {
 						return b, false
 					}
 				}
@@ -783,7 +787,7 @@ fields:
 			b = appendBool(b, *(*bool)(fp))
 		case eFloat64:
 			var ok bool
-			if b, ok = appendFloat(b, *(*float64)(fp), 64); !ok {
+			if b, ok = appendFloatGuess(b, *(*float64)(fp), 64, &e.longFloats); !ok {
 				return b, false
 			}
 		case eStruct:
@@ -1276,7 +1280,7 @@ func mapWordsSmall[W any](e *encoder, b []byte, n *enode, m map[string]W) ([]byt
 			b = appendBool(b, *(*bool)(p))
 		default:
 			var ok bool
-			if b, ok = appendFloat(b, *(*float64)(p), 64); !ok {
+			if b, ok = appendFloatGuess(b, *(*float64)(p), 64, &e.longFloats); !ok {
 				return b, false
 			}
 		}

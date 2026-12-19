@@ -649,6 +649,17 @@ func appendShortDecimal32(dst []byte, f, abs float64) ([]byte, bool) {
 // plain decimals except for very small or very large magnitudes. It reports
 // false for NaN and infinities, which JSON cannot represent.
 func appendFloat(dst []byte, f float64, bitSize int) ([]byte, bool) {
+	var long bool
+	return appendFloatGuess(dst, f, bitSize, &long)
+}
+
+// appendFloatGuess is appendFloat with a guess, kept by the caller across
+// calls, of whether f needs sixteen or seventeen digits. Documents tend to
+// hold one kind of number throughout: short decimals such as prices, for
+// which appendShortDecimal is quicker, or measurements at full precision,
+// which only appendShortest settles. The guess picks which to try first and
+// is updated from the result; the output does not depend on it.
+func appendFloatGuess(dst []byte, f float64, bitSize int, long *bool) ([]byte, bool) {
 	if math.IsInf(f, 0) || math.IsNaN(f) {
 		return dst, false
 	}
@@ -660,15 +671,27 @@ func appendFloat(dst []byte, f float64, bitSize int) ([]byte, bool) {
 		limit = 1 << 24
 	}
 	if abs < limit && f == math.Trunc(f) && (f != 0 || !math.Signbit(f)) {
-		return strconv.AppendInt(dst, int64(f), 10), true
+		return appendInt(dst, int64(f)), true
 	}
 	if abs >= 1e-6 {
 		if bitSize == 64 {
-			if out, ok := appendShortDecimal(dst, f, abs); ok {
-				return out, true
+			guess := *long
+			if !guess {
+				if out, ok := appendShortDecimal(dst, f, abs); ok {
+					return out, true
+				}
 			}
 			if abs >= 1e-3 && abs < 1e15 {
-				if out, ok := appendShortest(dst, f < 0, abs); ok {
+				if out, ok, wasLong := appendShortest(dst, f, abs); ok {
+					if wasLong != guess {
+						*long = wasLong
+					}
+					return out, true
+				}
+			}
+			if guess {
+				if out, ok := appendShortDecimal(dst, f, abs); ok {
+					*long = false
 					return out, true
 				}
 			}

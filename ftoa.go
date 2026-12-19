@@ -8,7 +8,7 @@ import (
 // appendShortest appends abs, a float64 that is not a whole number and lies
 // between 1e-3 and 1e15, as the shortest decimal that reads back as the same
 // float64, which is what strconv prints. It reports false for the few values
-// it leaves to strconv.
+// it leaves to strconv, and whether the result has sixteen digits or more.
 //
 // abs is m/2^s exactly, with m its 53-bit mantissa. Scaled by 10^k so that it
 // has seventeen digits before the point, it is the 128-bit integer N = m*10^k
@@ -31,17 +31,18 @@ import (
 // Left to strconv: a mantissa of all zeros, where the float below is closer
 // than the one above and "nearest" no longer decides; and any exact tie, in
 // rounding or at the edge of the range that reads back.
-func appendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
+func appendShortest(dst []byte, f, abs float64) (out []byte, ok, long bool) {
+	neg := f < 0
 	b := math.Float64bits(abs)
 	frac := b & (1<<52 - 1)
 	exp := int(b >> 52)
 	if frac == 0 {
-		return dst, false
+		return dst, false, false
 	}
 	m := frac | 1<<52
 	s := 1075 - exp
 	if s < 1 || s > 63 {
-		return dst, false
+		return dst, false, false
 	}
 
 	// 1233/4096 approximates log10(2). The estimate of the decimal exponent
@@ -50,7 +51,7 @@ func appendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
 	var hi, lo, n17 uint64
 	for {
 		if k < 1 {
-			return dst, false
+			return dst, false, false
 		}
 		hi, lo = bits.Mul64(m, pow10u[k])
 		if hi>>s == 0 {
@@ -61,7 +62,7 @@ func appendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
 		k--
 	}
 	if n17 < 1e16 {
-		return dst, false
+		return dst, false, false
 	}
 	rest := lo & (1<<s - 1) // what was shifted out, in units of 1/2^s
 	reach := pow10u[k] / 2
@@ -71,7 +72,7 @@ func appendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
 	// sixteen-digit decimal does not read back, no shorter one does.
 	q16, r := n17/10, n17%10
 	if r == 5 && rest == 0 {
-		return dst, false
+		return dst, false, false
 	}
 	q16 += b2u(r >= 5)
 	switch readsBack(q16*10, hi, lo, s, reach) {
@@ -81,34 +82,50 @@ func appendShortest(dst []byte, neg bool, abs float64) ([]byte, bool) {
 		case rest > half:
 			n17++
 		case rest == half:
-			return dst, false
+			return dst, false, false
 		}
-		return appendScaled(dst, neg, n17, k), true
+		return appendScaled(dst, neg, n17, k), true, true
 	case -1:
-		return dst, false
+		return dst, false, false
 	}
 
-	// Sixteen read back; fifteen or fewer may too.
+	// Sixteen read back; fifteen or fewer may too, but only if the nearest
+	// fifteen-digit decimal lies within half a float's spacing of n17. That
+	// spacing, in units of n17's last digit, is 10^k/2^s, below 1e17/2^52,
+	// so a fifteen-digit decimal more than 12 units away cannot read back.
 	q, r := n17/100, n17%100
+	if r > 12 && r < 88 {
+		return appendScaled(dst, neg, q16, k-1), true, true
+	}
 	if r == 50 && rest == 0 {
-		return dst, false
+		return dst, false, false
 	}
 	q += b2u(r >= 50)
 	switch readsBack(q*100, hi, lo, s, reach) {
 	case 0:
-		return appendScaled(dst, neg, q16, k-1), true
+		return appendScaled(dst, neg, q16, k-1), true, true
 	case -1:
-		return dst, false
+		return dst, false, false
 	}
+	// Trailing zeros come off in steps of eight, four, two and one: q has
+	// at most fifteen digits.
 	scale := k - 2
-	for q%10 == 0 {
-		q /= 10
-		scale--
+	if q%1e8 == 0 {
+		q, scale = q/1e8, scale-8
+	}
+	if q%1e4 == 0 {
+		q, scale = q/1e4, scale-4
+	}
+	if q%100 == 0 {
+		q, scale = q/100, scale-2
+	}
+	if q%10 == 0 {
+		q, scale = q/10, scale-1
 	}
 	if scale < 1 {
-		return dst, false
+		return dst, false, false
 	}
-	return appendScaled(dst, neg, q, scale), true
+	return appendScaled(dst, neg, q, scale), true, false
 }
 
 // readsBack compares c*2^s with the 128-bit number hi:lo. It returns 1 if they
