@@ -38,3 +38,5 @@ func WalkCompact(s string, html, seps bool) bool { return walkCompact(s, html, s
 
 // ProductFloat exposes the multiply-based float parser for testing.
 func ProductFloat(mant uint64, exp int) (float64, bool) { return productFloat(mant, exp) }
+
+func ValidUTF8(s string) bool { return validUTF8(s) }

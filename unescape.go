@@ -134,7 +134,7 @@ func (d *decoder) unescape(start, j int, seen uint64) (string, int, error) {
 	}
 	d.scratch = buf
 
-	if seen&msb != 0 && !utf8.Valid(buf) {
+	if seen&msb != 0 && !validUTF8(unsafe.String(unsafe.SliceData(buf), len(buf))) {
 		return toValidUTF8(unsafe.String(unsafe.SliceData(buf), len(buf))), j + 1, nil
 	}
 	return d.keep(unsafe.String(unsafe.SliceData(buf), len(buf))), j + 1, nil

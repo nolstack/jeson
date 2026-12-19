@@ -536,7 +536,7 @@ func (d *decoder) text(i int) (out string, end int, raw bool, err error) {
 		out, end, err = d.unescape(i, j, seen)
 		return out, end, false, err
 	}
-	if seen&msb != 0 && !utf8.ValidString(s[i:j]) {
+	if seen&msb != 0 && !validUTF8(s[i:j]) {
 		return toValidUTF8(s[i:j]), j + 1, false, nil
 	}
 	return s[i:j], j + 1, true, nil

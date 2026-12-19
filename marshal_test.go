@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nolstack/jeson"
 )
@@ -1129,6 +1130,28 @@ func TestStringWideBytes(t *testing.T) {
 							got, _ := jeson.Marshal(s)
 							if string(got) != string(want) {
 								t.Fatalf("%q: got %s, want %s", s, got, want)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestValidUTF8 compares validUTF8 with utf8.ValidString on every lead byte
+// with the continuation patterns that decide validity, at every alignment.
+func TestValidUTF8(t *testing.T) {
+	conts := []byte{0x00, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF}
+	for lead := 0x80; lead <= 0xFF; lead++ {
+		for _, c1 := range conts {
+			for _, c2 := range conts {
+				for _, c3 := range conts {
+					for pre := range 9 {
+						for cut := 1; cut <= 4; cut++ {
+							s := strings.Repeat("a", pre) + string([]byte{byte(lead), c1, c2, c3}[:cut]) + "é語"
+							if got, want := jeson.ValidUTF8(s), utf8.ValidString(s); got != want {
+								t.Fatalf("%q: got %v, want %v", s, got, want)
 							}
 						}
 					}
