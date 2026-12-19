@@ -1160,3 +1160,43 @@ func TestValidUTF8(t *testing.T) {
 		}
 	}
 }
+
+// TestIndentationLayouts decodes, validates and compacts documents laid out
+// with many kinds of indentation, which take either of two whitespace paths
+// depending on how the document starts, and compares with encoding/json.
+func TestIndentationLayouts(t *testing.T) {
+	docs := []string{
+		`{"a":[1,2,{"b":"c","d":[true,null,{}]}],"e":{"f":{"g":[[],[1.5e3]]}},"h":"x y"}`,
+		`[{"k":"v"},[[["deep"]]],"s",-0.25,{"a":{"b":{"c":{"d":{"e":{"f":1}}}}}}]`,
+	}
+	indents := []string{" ", "  ", "    ", "        ", "             ", "\t", "\t  ", " \t"}
+	for _, doc := range docs {
+		for _, ind := range indents {
+			for _, nl := range []string{"\n", "\r\n", "\n\n"} {
+				var buf bytes.Buffer
+				if err := json.Indent(&buf, []byte(doc), "", ind); err != nil {
+					t.Fatal(err)
+				}
+				in := []byte(strings.ReplaceAll(buf.String(), "\n", nl))
+				for _, tail := range []string{"", " ", "\n" + ind, "x", "\n" + ind + "]"} {
+					in := append(bytes.Clone(in), tail...)
+					var want, got any
+					werr := json.Unmarshal(in, &want)
+					gerr := jeson.Unmarshal(in, &got)
+					// After an error jeson's target is unspecified.
+					if (werr == nil) != (gerr == nil) || werr == nil && fmt.Sprint(want) != fmt.Sprint(got) {
+						t.Fatalf("Unmarshal %q: got %v %v, want %v %v", in, got, gerr, want, werr)
+					}
+					if json.Valid(in) != jeson.Valid(in) {
+						t.Fatalf("Valid %q", in)
+					}
+					var wb, gb bytes.Buffer
+					werr, gerr = json.Compact(&wb, in), jeson.Compact(&gb, in)
+					if (werr == nil) != (gerr == nil) || wb.String() != gb.String() {
+						t.Fatalf("Compact %q: got %q %v, want %q %v", in, gb.String(), gerr, wb.String(), werr)
+					}
+				}
+			}
+		}
+	}
+}

@@ -57,7 +57,8 @@ func (d *decoder) boxFloat(f float64) any {
 		return f
 	}
 	if len(d.floats) == cap(d.floats) {
-		d.floats = make([]float64, 0, min(max(2*cap(d.floats), 16), 256))
+		// Each number takes at least two bytes of input with its comma.
+		d.floats = make([]float64, 0, max(min(max(2*cap(d.floats), 16), 256, len(d.s)/2), 1))
 	}
 	d.floats = append(d.floats, f)
 	var v any

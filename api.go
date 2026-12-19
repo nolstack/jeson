@@ -25,6 +25,7 @@ type (
 // Valid reports whether data is a valid JSON encoding.
 func Valid(data []byte) bool {
 	d := decoder{s: unsafe.String(unsafe.SliceData(data), len(data))}
+	d.spaced = spacedLayout(d.s)
 	if end, err := d.skip(d.ws(0)); err == nil && d.ws(end) == len(data) {
 		return true
 	}

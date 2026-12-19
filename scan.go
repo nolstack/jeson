@@ -51,33 +51,53 @@ func (d *decoder) ws(i int) int {
 
 // spaces skips whitespace starting at s[i].
 func (d *decoder) spaces(i int) int {
+	if d.spaced {
+		return d.indentation(i)
+	}
 	s := d.s
 	// Every whitespace byte is at most ' ', which settles the usual next
 	// byte, a quote or a bracket, with one compare.
 	for i < len(s) && s[i] <= ' ' && isSpace[s[i]] {
-		if s[i] == '\n' {
-			return d.indent(i + 1)
-		}
 		i++
 	}
 	return i
 }
 
-// indent skips the whitespace that starts a line: each word read counts the
-// spaces at its start, so indentation takes a step per eight columns.
-func (d *decoder) indent(i int) int {
+// indentation is spaces for input laid out with lines indented by spaces:
+// after each line break, a word read counts the spaces at its start, so the
+// indentation takes a step per eight columns. For other input the work per
+// line costs more than it saves.
+func (d *decoder) indentation(i int) int {
 	s := d.s
-	for i+8 <= len(s) {
-		if m := load64(s, i) ^ lsb*' '; m != 0 {
-			i += bits.TrailingZeros64(m) >> 3
-			if s[i] > ' ' {
-				return i
-			}
-			break
+	for i < len(s) {
+		c := s[i]
+		if c > ' ' || !isSpace[c] {
+			return i
 		}
-		i += 8
+		i++
+		if c != '\n' {
+			continue
+		}
+		for i+8 <= len(s) {
+			if m := load64(s, i) ^ lsb*' '; m != 0 {
+				i += bits.TrailingZeros64(m) >> 3
+				break
+			}
+			i += 8
+		}
 	}
-	return d.spaces(i)
+	return i
+}
+
+// spacedLayout reports whether s looks indented with spaces: a line break
+// among its first bytes, as after an opening bracket, followed by two spaces.
+func spacedLayout(s string) bool {
+	for i := 0; i < len(s) && i < 4; i++ {
+		if s[i] == '\n' {
+			return i+2 < len(s) && s[i+1] == ' ' && s[i+2] == ' '
+		}
+	}
+	return false
 }
 
 var isSpace = [256]bool{' ': true, '\n': true, '\t': true, '\r': true}

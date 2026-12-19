@@ -439,7 +439,7 @@ func appendCompact(dst, src []byte, html, separators bool) ([]byte, bool) {
 	if len(s) > 1 && (s[0] == '{' || s[0] == '[') && walkCompact(s, html, separators) {
 		return append(dst, src...), true
 	}
-	d := decoder{s: s, copying: true, escape: html || separators, html: html, seps: separators, out: dst}
+	d := decoder{s: s, copying: true, escape: html || separators, html: html, seps: separators, out: dst, spaced: spacedLayout(s)}
 	if start := d.ws(0); start < len(s) && (s[start] == '{' || s[start] == '[') {
 		d.from = start
 		if end, err := d.skipNested(start); err == nil && d.ws(end) == len(s) {
@@ -453,6 +453,7 @@ func appendCompact(dst, src []byte, html, separators bool) ([]byte, bool) {
 
 func appendCompactSlow(dst, src []byte, html, separators bool) ([]byte, bool) {
 	d := decoder{s: unsafe.String(unsafe.SliceData(src), len(src))}
+	d.spaced = spacedLayout(d.s)
 	end, err := d.skip(d.ws(0))
 	if err != nil || d.ws(end) != len(src) {
 		return dst, false

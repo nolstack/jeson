@@ -56,23 +56,33 @@ type decoder struct {
 	// boxFloat. strs is where short strings are copied; see keep.
 	floats []float64
 	strs   []byte
+	kept   int
+
+	// spaced selects the whitespace skipping for input indented with
+	// spaces; see spacedLayout.
+	spaced bool
 }
 
-// keep returns a copy of a string read from the input. Short strings are
-// copied into shared arrays of up to 8 KiB, one allocation for many of them,
-// rather than one allocation each. A string keeps the array it is in alive,
-// so the arrays stay small and long strings get memory of their own.
+// keep returns a copy of a string read from the input. Past the first few,
+// short strings are copied into shared arrays of up to 8 KiB, one allocation
+// for many of them, rather than one allocation each. A string keeps the array
+// it is in alive, so the arrays stay small and long strings get memory of
+// their own. A small document gains nothing from an array, so its strings are
+// copied one by one.
 func (d *decoder) keep(s string) string {
 	n := len(s)
 	if n == 0 {
 		return ""
 	}
-	if n > keepMax {
+	if n > keepMax || d.kept < keepFirst {
+		d.kept++
 		return strings.Clone(s)
 	}
 	if cap(d.strs)-len(d.strs) < n {
-		// The memory is not cleared: only bytes copied in are ever seen.
-		d.strs = outputBuffer(min(max(2*cap(d.strs), 1024), keepArray))
+		// The strings kept never add up to more than the input, which
+		// bounds the array for a short one. The memory is not cleared:
+		// only bytes copied in are ever seen.
+		d.strs = outputBuffer(max(min(max(2*cap(d.strs), 1024), keepArray, len(d.s)), n))
 	}
 	at := len(d.strs)
 	d.strs = append(d.strs, s...)
@@ -80,6 +90,7 @@ func (d *decoder) keep(s string) string {
 }
 
 const (
+	keepFirst = 32      // strings copied one by one before arrays are used
 	keepMax   = 512     // longest string copied into a shared array
 	keepArray = 8 << 10 // largest shared array
 )
