@@ -35,3 +35,6 @@ func EncodeFallbacks() int64 { return encodeFallbacks.Load() }
 
 // WalkCompact exposes the compact-input check for testing.
 func WalkCompact(s string, html, seps bool) bool { return walkCompact(s, html, seps) }
+
+// ProductFloat exposes the multiply-based float parser for testing.
+func ProductFloat(mant uint64, exp int) (float64, bool) { return productFloat(mant, exp) }

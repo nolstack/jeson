@@ -535,25 +535,35 @@ func toValidUTF8(s string) string {
 	return string(b)
 }
 
+// eightDigitsAt reports whether all eight bytes of w are ASCII digits: adding
+// 0x46 carries out of any byte above '9', subtracting '0' borrows out of any
+// byte below it.
+func eightDigitsAt(w uint64) bool {
+	return ((w+0x4646464646464646)|(w-0x3030303030303030))&msb == 0
+}
+
+// eightDigitsValue returns the number written by the eight ASCII digits of w,
+// the first in the lowest byte. The three multiplies fold the digit values
+// pairwise into one number.
+func eightDigitsValue(w uint64) uint64 {
+	w -= 0x3030303030303030
+	w = (w * 10) + (w >> 8)
+	return (((w & 0x000000FF000000FF) * 0x000F424000000064) + (((w >> 16) & 0x000000FF000000FF) * 0x0000271000000001)) >> 32
+}
+
 // digits reads an unsigned decimal integer, rejecting leading zeros, fractions,
 // exponents and values beyond uint64.
 func (d *decoder) digits(i int) (uint64, int, bool) {
 	s := d.s
 	start := i
 	var u uint64
-	// Eight digits at a time while there are that many. The test adds 0x46
-	// to carry out of any byte above '9' and subtracts '0' to borrow out of
-	// any byte below it. The three multiplies then fold the eight digit
-	// values pairwise into one number.
+	// Eight digits at a time while there are that many.
 	for i+8 <= len(s) {
 		w := load64(s, i)
-		if ((w+0x4646464646464646)|(w-0x3030303030303030))&msb != 0 {
+		if !eightDigitsAt(w) {
 			break
 		}
-		w -= 0x3030303030303030
-		w = (w * 10) + (w >> 8)
-		w = (((w & 0x000000FF000000FF) * 0x000F424000000064) + (((w >> 16) & 0x000000FF000000FF) * 0x0000271000000001)) >> 32
-		u = u*100000000 + w
+		u = u*100000000 + eightDigitsValue(w)
 		i += 8
 	}
 	for i < len(s) {
@@ -715,6 +725,16 @@ func (d *decoder) number(i, bitSize int) (float64, int, bool) {
 	if i < len(s) && s[i] == '.' {
 		i++
 		fracStart := i
+		// Fractions are often long: eight digits at a time first.
+		for i+8 <= len(s) {
+			w := load64(s, i)
+			if eightDigitsAt(w) {
+				mant = mant*100000000 + eightDigitsValue(w)
+				i += 8
+				continue
+			}
+			break
+		}
 		for i < len(s) {
 			c := s[i] - '0'
 			if c > 9 {
@@ -778,7 +798,11 @@ func (d *decoder) number(i, bitSize int) (float64, int, bool) {
 	// Next, exact integer arithmetic, for the sixteen and seventeen digit
 	// numbers that a float64 prints as.
 	if bitSize == 64 && (nd <= 19 || significantDigits(s[start:i]) <= 19) {
-		if f, ok := exactFloat(mant, exp); ok {
+		f, ok := productFloat(mant, exp)
+		if !ok {
+			f, ok = exactFloat(mant, exp)
+		}
+		if ok {
 			if neg {
 				f = -f
 			}

@@ -932,3 +932,66 @@ func TestMarshalFloatGroups(t *testing.T) {
 }
 
 type myPair [2]float64
+
+// TestProductFloat holds the multiply-based float parser to strconv on random
+// mantissas of every length and exponents across its range, on decimals next
+// to the halfway points between floats, and on powers of ten, and checks that
+// it leaves few values undecided.
+func TestProductFloat(t *testing.T) {
+	rng := rand.New(rand.NewPCG(11, 12))
+	total, undecided := 0, 0
+	check := func(mant uint64, exp int) {
+		total++
+		got, ok := jeson.ProductFloat(mant, exp)
+		if !ok {
+			undecided++
+			return
+		}
+		want, err := strconv.ParseFloat(strconv.FormatUint(mant, 10)+"e"+strconv.Itoa(exp), 64)
+		if err != nil || got != want {
+			t.Fatalf("%de%d: got %v, want %v (%v)", mant, exp, got, want, err)
+		}
+	}
+	rounds := 2_000_000
+	if testing.Short() {
+		rounds = 200_000
+	}
+	for range rounds {
+		digits := rng.IntN(19) + 1
+		mant := rng.Uint64N(uint64(math.Pow10(digits)))
+		check(mant, rng.IntN(129)-64)
+		check(rng.Uint64(), rng.IntN(129)-64)
+	}
+	// Random input should almost never be left undecided; the midpoints
+	// below are, by design.
+	if undecided*1000 > total {
+		t.Errorf("%d of %d random values left undecided", undecided, total)
+	}
+	// Decimals at and next to the midpoint of two neighbouring floats, which
+	// is where rounding is hardest. The midpoint of f and its successor is
+	// exact in 17 to 19 digits for many f; those that need more are skipped.
+	for range rounds / 4 {
+		f := math.Float64frombits(uint64(1023-60+rng.IntN(120))<<52 | rng.Uint64()>>12)
+		g := math.Nextafter(f, math.Inf(1))
+		mid := new(big.Float).SetPrec(200).Add(new(big.Float).SetFloat64(f), new(big.Float).SetFloat64(g))
+		mid.Quo(mid, big.NewFloat(2))
+		text := mid.Text('e', 18)
+		dot := strings.IndexByte(text, '.')
+		ei := strings.IndexByte(text, 'e')
+		mant, err := strconv.ParseUint(text[:dot]+text[dot+1:ei], 10, 64)
+		if err != nil {
+			continue
+		}
+		e, _ := strconv.Atoi(text[ei+1:])
+		exp := e - (ei - dot - 1)
+		for _, d := range []int64{-1, 0, 1} {
+			check(uint64(int64(mant)+d), exp)
+		}
+	}
+	for e := -64; e <= 64; e++ {
+		check(1, e)
+		check(math.MaxUint64, e)
+		check(9007199254740993, e)
+	}
+	t.Logf("%d of %d values left undecided", undecided, total)
+}
