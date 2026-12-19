@@ -1111,3 +1111,29 @@ func TestMarshalTime(t *testing.T) {
 		}
 	}
 }
+
+// TestStringWideBytes compares strings with every lead byte from C0 up
+// followed by every continuation pattern that decides validity, after ASCII
+// and after CJK text, with encoding/json.
+func TestStringWideBytes(t *testing.T) {
+	conts := []byte{0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xA8, 0xA9, 0xBF, 0xC0}
+	for lead := 0xC0; lead <= 0xFF; lead++ {
+		for _, c1 := range conts {
+			for _, c2 := range conts {
+				for _, c3 := range conts {
+					for _, pre := range []string{"", "a", "日本"} {
+						for cut := 1; cut <= 4; cut++ {
+							seq := []byte{byte(lead), c1, c2, c3}[:cut]
+							s := pre + string(seq) + "語x"
+							want, _ := json.Marshal(s)
+							got, _ := jeson.Marshal(s)
+							if string(got) != string(want) {
+								t.Fatalf("%q: got %s, want %s", s, got, want)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}

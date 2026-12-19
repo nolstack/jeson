@@ -310,12 +310,19 @@ func appendEscaped(dst []byte, s string, from int, html bool) []byte {
 	return append(dst, '"')
 }
 
-// wideRun returns the end of the run of well-formed two- and three-byte
-// characters that starts at s[i], leaving out U+2028 and U+2029, which are
-// escaped.
+// wideRun returns the end of the run of well-formed multi-byte characters
+// that starts at s[i], leaving out U+2028 and U+2029, which are escaped.
 func wideRun(s string, i int) int {
 	for i+1 < len(s) {
-		c, c1 := s[i], s[i+1]
+		c := s[i]
+		// Leading bytes E3 to EC, which cover the CJK scripts, start a
+		// valid character whenever two continuation bytes follow.
+		if c-0xE3 <= 0xEC-0xE3 && i+2 < len(s) &&
+			(uint16(s[i+1])|uint16(s[i+2])<<8)&0xC0C0 == 0x8080 {
+			i += 3
+			continue
+		}
+		c1 := s[i+1]
 		if c1&0xC0 != 0x80 {
 			break
 		}
@@ -323,7 +330,17 @@ func wideRun(s string, i int) int {
 			i += 2
 			continue
 		}
-		if c < 0xE0 || c > 0xEF || i+2 >= len(s) {
+		if c >= 0xF0 {
+			// F0 must not encode what fits three bytes, and nothing
+			// past F4 8F is a character.
+			if c > 0xF4 || i+3 >= len(s) || c == 0xF0 && c1 < 0x90 || c == 0xF4 && c1 >= 0x90 ||
+				(uint16(s[i+2])|uint16(s[i+3])<<8)&0xC0C0 != 0x8080 {
+				break
+			}
+			i += 4
+			continue
+		}
+		if c < 0xE0 || i+2 >= len(s) {
 			break
 		}
 		c2 := s[i+2]
