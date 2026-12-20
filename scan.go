@@ -583,7 +583,7 @@ key:
 					if escape && escapeMask(body, html, seps)&(1<<(8*k)-1) != 0 {
 						d.rewrite(i, i+k+2)
 					}
-					st, i = i, i+k+2
+					i += k + 2
 					if s[i] == ':' && s[i+1] > ' ' {
 						i++
 						c = s[i]

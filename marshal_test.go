@@ -499,7 +499,6 @@ func TestBlockAllocation(t *testing.T) {
 			t.Fatalf("decode %d differs from the source", i)
 		}
 	}
-	got = nil
 	runtime.GC()
 	for i, l := range kept {
 		if l.N != i%40 || *l.Name != fmt.Sprint("leaf-", i%40) {
@@ -1064,7 +1063,9 @@ func TestDecodedStringsIndependent(t *testing.T) {
 	}
 	for range 50 {
 		var other rec
-		jeson.Unmarshal([]byte(`{"A":"AAAAAAAAAAAA","L":["BBBBBBBB","CCCCCCCC"]}`), &other)
+		if err := jeson.Unmarshal([]byte(`{"A":"AAAAAAAAAAAA","L":["BBBBBBBB","CCCCCCCC"]}`), &other); err != nil {
+			t.Fatal(err)
+		}
 	}
 	runtime.GC()
 	if now := fmt.Sprintf("%#v", got); now != want {
@@ -1081,7 +1082,7 @@ func TestMarshalTime(t *testing.T) {
 		O  time.Time `json:",omitempty"`
 		S  []time.Time
 		M  map[string]time.Time
-		Ts time.Time `json:",string"`
+		Ts time.Time `json:",string"` //nolint:staticcheck // ignored by encoding/json, tested on purpose
 	}
 	east := time.FixedZone("", 7*3600+30*60)
 	west := time.FixedZone("", -(23*3600 + 59*60))

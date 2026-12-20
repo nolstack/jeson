@@ -3,8 +3,8 @@ package benchmark
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"github.com/nolstack/jeson"
+	"io"
 	"reflect"
 	"testing"
 	"time"

@@ -379,9 +379,10 @@ func (f *frame) walk(s string, i, end, start int) bool {
 		case f.esc:
 			f.esc = false
 		case f.inStr:
-			if c == '\\' {
+			switch c {
+			case '\\':
 				f.esc = true
-			} else if c == '"' {
+			case '"':
 				f.inStr = false
 			}
 		case c == '"':

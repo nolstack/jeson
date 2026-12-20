@@ -134,7 +134,7 @@ type quoted struct {
 	B   bool    `json:",string"`
 	S   string  `json:",string"`
 	P   *int    `json:",string"`
-	L   []int   `json:",string"`
+	L   []int   `json:",string"` //nolint:staticcheck // ignored by encoding/json, tested on purpose
 }
 
 type odd struct {

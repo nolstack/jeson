@@ -1479,7 +1479,7 @@ func ifaceToAny(t reflect.Type, p unsafe.Pointer) any {
 // in this Go version; if not, it goes through reflect instead.
 var itabLayoutOK = func() bool {
 	type iface struct{ tab, data unsafe.Pointer }
-	var probe error = errBail
+	probe := error(errBail)
 	var want any = errBail
 	in := (*iface)(unsafe.Pointer(&probe))
 	got := *(*unsafe.Pointer)(unsafe.Add(in.tab, unsafe.Sizeof(uintptr(0))))

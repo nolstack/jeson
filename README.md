@@ -9,6 +9,7 @@ byte-identical output, zero dependencies.
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/nolstack/jeson.svg)](https://pkg.go.dev/github.com/nolstack/jeson)
 [![test](https://github.com/nolstack/jeson/actions/workflows/test.yml/badge.svg)](https://github.com/nolstack/jeson/actions/workflows/test.yml)
+[![coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/nolstack/jeson/badges/coverage.json)](https://github.com/nolstack/jeson/actions/workflows/test.yml)
 [![Go](https://img.shields.io/badge/go-1.23%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](go.mod)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
