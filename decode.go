@@ -371,7 +371,8 @@ func (d *decoder) slice(n *node, p unsafe.Pointer, i int) (int, error) {
 		return i + 1, nil
 	}
 
-	// Start from the length this slice had last time to avoid regrowing.
+	// Start from the length slices of this type had lately, to avoid
+	// regrowing.
 	hint := int(n.hint.Load())
 	want := hint
 	if want == 0 {
@@ -411,11 +412,21 @@ func (d *decoder) slice(n *node, p unsafe.Pointer, i int) (int, error) {
 			}
 		case ']':
 			h.len = length
-			// Rise to a longer length at once, decay toward shorter ones.
-			if length > hint {
-				n.hint.Store(int32(min(length, 1<<20)))
-			} else if length < hint {
-				n.hint.Store(int32(hint - (hint-length+7)/8))
+			// Rise to a longer length at once and decay toward shorter
+			// ones slowly, as varying lengths are best served by the
+			// longer; but after a slice that used under a quarter of its
+			// array and left more than 4 KiB unused, drop to its length,
+			// so that one long slice among short ones, as in geometry,
+			// does not leave the next many with long arrays.
+			next := length
+			switch {
+			case length < hint/4 && uintptr(hint-length)*n.elemSize > 4<<10:
+				next = length
+			case length < hint:
+				next = hint - (hint-length+7)/8
+			}
+			if next != hint {
+				n.hint.Store(int32(min(next, 1<<20)))
 			}
 			d.depth--
 			return i + 1, nil
