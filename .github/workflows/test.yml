@@ -45,9 +45,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - uses: golangci/golangci-lint-action@v8
-        with:
-          version: v2.13.2
+      # Built with the Go in use: a prebuilt binary cannot read the export
+      # data of a newer Go.
+      - run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.2
+      - run: golangci-lint run ./...
 
   # Publishes the test coverage of main as a badge: a JSON file for
   # shields.io on a branch of its own, rewritten as one commit each time.
