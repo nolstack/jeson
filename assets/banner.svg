@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 300" width="860" height="300" role="img" aria-label="jeson">
+  <defs>
+    <linearGradient id="brace" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5DD3F0"/>
+      <stop offset="1" stop-color="#007D9C"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFD84D"/>
+      <stop offset="1" stop-color="#FF9F1A"/>
+    </linearGradient>
+    <linearGradient id="word" gradientUnits="userSpaceOnUse" x1="300" y1="60" x2="850" y2="260">
+      <stop offset="0" stop-color="#2BBBE0"/>
+      <stop offset="1" stop-color="#0A8CB0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- mark -->
+  <g fill="none" stroke="url(#brace)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M106 42C80 42 74 56 74 80V116C74 136 64 150 44 150C64 150 74 164 74 184V220C74 244 80 258 106 258"/>
+    <path d="M194 42C220 42 226 56 226 80V116C226 136 236 150 256 150C236 150 226 164 226 184V220C226 244 220 258 194 258"/>
+  </g>
+  <path d="M174 62L106 162H145L124 238L196 132H157Z" fill="url(#bolt)" stroke="url(#bolt)" stroke-width="6" stroke-linejoin="round"/>
+
+  <!-- wordmark: x-height 100 to 200, monoline -->
+  <g fill="none" stroke="url(#word)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" transform="translate(300 0)">
+    <!-- j -->
+    <path d="M40 104V214C40 244 28 256 4 256"/>
+    <!-- e -->
+    <path d="M92 152H182A45 45 0 1 0 169 184"/>
+    <!-- s -->
+    <path d="M286 116C274 102 254 100 238 104C220 109 214 124 222 138C232 154 290 146 290 178C290 200 266 208 246 204C232 201 222 194 216 186"/>
+    <!-- o -->
+    <circle cx="368" cy="152" r="46"/>
+    <!-- n -->
+    <path d="M450 200V104M450 150C450 118 466 102 494 102C522 102 538 118 538 150V200"/>
+  </g>
+  <circle cx="340" cy="64" r="14" fill="#2BBBE0"/>
+</svg>
