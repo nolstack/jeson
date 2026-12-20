@@ -63,16 +63,22 @@ type decoder struct {
 	spaced bool
 }
 
-// keep returns a copy of a string read from the input. Past the first few,
-// short strings are copied into shared arrays of up to 8 KiB, one allocation
-// for many of them, rather than one allocation each. A string keeps the array
-// it is in alive, so the arrays stay small and long strings get memory of
-// their own. A small document gains nothing from an array, so its strings are
-// copied one by one.
+// keep returns a copy of a string read from the input.
+//
+// The first few strings of a call are copied one by one, a small document
+// gaining nothing from more: short values through a table of values seen
+// before, which returns a repeated one with no allocation. Past those, short
+// strings are copied into shared arrays of up to 8 KiB, one allocation for
+// many of them. A string keeps the array it is in alive, so the arrays stay
+// small and long strings get memory of their own.
 func (d *decoder) keep(s string) string {
 	n := len(s)
 	if n == 0 {
 		return ""
+	}
+	if n <= valueMaxLen && d.kept < keepFirst {
+		d.kept++
+		return internValue(s)
 	}
 	if n > keepMax || d.kept < keepFirst {
 		d.kept++

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1199,4 +1200,38 @@ func TestIndentationLayouts(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestRepeatedValuesConcurrent decodes short values that repeat, from many
+// goroutines at once, while the table of values is filled and replaced: every
+// result must equal the input, and must not change when the input does.
+func TestRepeatedValuesConcurrent(t *testing.T) {
+	type rec struct {
+		A, B, C string
+		L       []string
+	}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 2000 {
+				a, b := fmt.Sprintf("v%d", i%40), fmt.Sprintf("g%d-%d", g, i%7)
+				in := []byte(fmt.Sprintf(`{"A":%q,"B":%q,"C":"same","L":[%q,%q,"0123456789abcdef"]}`, a, b, b, a))
+				var r rec
+				if err := jeson.Unmarshal(in, &r); err != nil {
+					t.Error(err)
+					return
+				}
+				for k := range in {
+					in[k] = 'X'
+				}
+				if r.A != a || r.B != b || r.C != "same" || len(r.L) != 3 || r.L[0] != b || r.L[1] != a || r.L[2] != "0123456789abcdef" {
+					t.Errorf("got %+v for %q %q", r, a, b)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
