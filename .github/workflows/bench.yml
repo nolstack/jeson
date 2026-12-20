@@ -9,6 +9,12 @@ on:
       count:
         description: Runs per benchmark (medians are reported)
         default: "3"
+      jsonbench:
+        description: Optional -bench pattern for jsonbench, to run only some cases
+        default: ""
+      goccy:
+        description: Optional -bench pattern for goccy's suite
+        default: ""
 
 permissions:
   contents: read
@@ -37,6 +43,8 @@ jobs:
           go-version: stable
           cache: false
       - name: Run ${{ matrix.suite }}
+        env:
+          BENCH: ${{ matrix.suite == 'jsonbench' && inputs.jsonbench || inputs.goccy }}
         run: .github/bench/run.sh ${{ matrix.suite }} out ${{ inputs.count }}
       - name: Summarize
         run: |
