@@ -26,25 +26,25 @@ That is the whole migration.
 <div align="center">
 <table>
 <tr>
-<td align="center" width="180"><h3>2.9×</h3><sub>faster than<br>encoding/json</sub></td>
-<td align="center" width="180"><h3>2.2×</h3><sub>faster than<br>encoding/json/v2</sub></td>
-<td align="center" width="180"><h3>2.3×</h3><sub>faster than<br>sonic (std mode)</sub></td>
+<td align="center" width="180"><h3>2.7–2.9×</h3><sub>faster than<br>encoding/json</sub></td>
+<td align="center" width="180"><h3>2.1–2.3×</h3><sub>faster than<br>encoding/json/v2</sub></td>
+<td align="center" width="180"><h3>1.4–2.3×</h3><sub>faster than<br>sonic (std mode)</sub></td>
 </tr>
 <tr>
-<td align="center" width="180"><h3>1.24×</h3><sub>faster than<br>goccy/go-json</sub></td>
+<td align="center" width="180"><h3>1.15–1.24×</h3><sub>faster than<br>goccy/go-json</sub></td>
 <td align="center" width="180"><h3>2×</h3><sub>fewer allocations<br>than encoding/json</sub></td>
 <td align="center" width="180"><h3>0</h3><sub>dependencies,<br>assembly or cgo</sub></td>
 </tr>
 </table>
 </div>
 
-<sub>Geometric means over the 36 cases of <a href="https://github.com/go-json-experiment/jsonbench">jsonbench</a>, the benchmark of the <code>encoding/json/v2</code> effort. Apple M1 Max, Go 1.27.1. <a href="#benchmarks">All numbers and every loss below.</a></sub>
+<sub>Geometric means over the 36 cases of <a href="https://github.com/go-json-experiment/jsonbench">jsonbench</a>, the benchmark of the <code>encoding/json/v2</code> effort, on Linux amd64, Linux arm64 and Apple M1 (Go 1.27). Ranges go from the slowest to the fastest platform. <a href="#benchmarks">All numbers and every loss below.</a></sub>
 
 ---
 
 ## Why jeson
 
-- 🚀 **Faster than the field.** In 731 head-to-head cases across two independent suites, jeson wins every jsonbench case against `encoding/json/v2`, segmentio, sonnet and sonic in std mode, does not lose one to `encoding/json` or goccy/go-json there, and wins every case of goccy/go-json's own suite against `encoding/json`, jsoniter and sonic in std mode.
+- 🚀 **Faster than the field, without assembly.** Measured on Linux amd64, Linux arm64 and Apple M1 with two independent suites: jeson loses 1 of 396 cases to `encoding/json` and none of 108 to `encoding/json/v2`, and is faster than every other library on average. Where goccy/go-json and sonic run hand-written SIMD assembly, as they do for long strings on amd64, they can still win single cases, and every one of those is [listed below](#where-jeson-does-not-win).
 - 🪶 **Fewer allocations.** About half the allocations of `encoding/json`, a third fewer than goccy/go-json, a seventh of sonic's in std mode. Decoding a large struct takes 18 allocations where goccy needs 134 and `encoding/json` 99.
 - 🎯 **Same output, byte for byte.** Same escaping, float formatting, map key order, struct tag rules and errors (`*json.SyntaxError`, `*json.UnmarshalTypeError`, ...). Every test compares jeson with `encoding/json`, on Go 1.23 and the current release.
 - 🧩 **The real `encoding/json` types.** `Marshaler`, `Unmarshaler`, `RawMessage`, `Number` and the error types *are* the standard library's types, not copies. Your `MarshalJSON` methods and `errors.As` checks keep working.
@@ -87,26 +87,28 @@ Available: `Marshal`, `MarshalIndent`, `Unmarshal`, `Valid`, `Compact`, `Indent`
 
 Two suites, neither written by jeson. jeson was added as one more participant, using each suite's own benchmark bodies and payloads.
 
-In every table, a number is how many times better jeson is than that library: **above 1.0×, jeson wins**. A case within ±3% is a tie.
+In every table, a number is how many times better jeson is than that library: **above 1.0×, jeson wins**. A case within ±3% is a tie; wins/ties/losses are given as W/T/L.
+
+Three platforms: Linux amd64 and Linux arm64 on GitHub Actions runners (4 vCPUs, Go 1.27.5), and an Apple M1 Max (Go 1.27.1). Every run is reproducible with [`.github/bench/run.sh`](.github/bench/run.sh), and the runners publish theirs through the [bench workflow](.github/workflows/bench.yml).
 
 ### jsonbench
 
 [go-json-experiment/jsonbench](https://github.com/go-json-experiment/jsonbench) is the benchmark of the `encoding/json/v2` effort: six real-world datasets (GeoJSON, a ticket catalog, medical records, Twitter, a Go source tree, multilingual text), each encoded and decoded as Go structs, as `any` and as raw values.
 
-**Speed**
+**Speed**: geometric mean over the 36 cases, then W/T/L.
 
-| vs | wins | ties | losses | geomean |
-|---|:-:|:-:|:-:|:-:|
-| `encoding/json` | **35** | 1 | 0 | **2.88×** |
-| `encoding/json/v2` | **36** | 0 | 0 | **2.21×** |
-| segmentio/encoding | **36** | 0 | 0 | **2.86×** |
-| sugawarayuuta/sonnet | **36** | 0 | 0 | **1.95×** |
-| bytedance/sonic (`ConfigStd`) | **36** | 0 | 0 | **2.26×** |
-| goccy/go-json | **35** | 1 | 0 | **1.24×** |
-| json-iterator/go | 30 | 0 | 6 | 1.48× |
-| bytedance/sonic (default) | 24 | 0 | 12 | 1.40× |
+| vs | Linux amd64 | Linux arm64 | Apple M1 |
+|---|:-:|:-:|:-:|
+| `encoding/json` | **2.74×** 35/1/0 | **2.89×** 35/0/1 | **2.88×** 35/1/0 |
+| `encoding/json/v2` | **2.11×** 36/0/0 | **2.27×** 36/0/0 | **2.21×** 36/0/0 |
+| segmentio/encoding | **3.12×** 36/0/0 | **2.70×** 36/0/0 | **2.86×** 36/0/0 |
+| sugawarayuuta/sonnet | **1.72×** 36/0/0 | **1.85×** 36/0/0 | **1.95×** 36/0/0 |
+| bytedance/sonic (`ConfigStd`) | **1.41×** 27/2/7 | **2.13×** 36/0/0 | **2.26×** 36/0/0 |
+| goccy/go-json | **1.15×** 29/3/4 | **1.23×** 33/2/1 | **1.24×** 35/1/0 |
+| json-iterator/go | **1.47×** 30/0/6 | **1.52×** 30/0/6 | **1.48×** 30/0/6 |
+| bytedance/sonic (default) | 1.01× 21/2/13 | **1.32×** 24/0/12 | **1.40×** 24/0/12 |
 
-**Memory**: allocations per operation, and bytes allocated per operation.
+**Memory**: allocations per operation, and bytes allocated per operation. These hardly change between platforms; Apple M1 shown.
 
 | vs | fewer allocs | same | more | allocs | bytes |
 |---|:-:|:-:|:-:|:-:|:-:|
@@ -121,14 +123,14 @@ In every table, a number is how many times better jeson is than that library: **
 
 ```mermaid
 xychart-beta
-    title "jsonbench: how many times faster jeson is (geometric mean)"
+    title "jsonbench on Apple M1: how many times faster jeson is"
     x-axis ["encoding/json", "segmentio", "sonic std", "json/v2", "sonnet", "jsoniter", "sonic", "goccy"]
     y-axis "× faster" 0 --> 3
     bar [2.88, 2.86, 2.26, 2.21, 1.95, 1.48, 1.40, 1.24]
 ```
 
 <details>
-<summary><b>All 36 cases (speed)</b></summary>
+<summary><b>All 36 cases on Apple M1 (speed)</b></summary>
 
 | data / target / op | jeson | std | v2 | jsoniter | segmentio | goccy | sonic | sonic std | sonnet |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -175,19 +177,19 @@ xychart-beta
 
 The benchmark suite of [goccy/go-json](https://github.com/goccy/go-json/tree/master/benchmarks), its home turf: small, medium and large structs, maps, interfaces, streams, slow readers and LLM API payloads.
 
-**Speed**
+**Speed**: geometric mean, then W/T/L.
 
-| vs | cases | wins | ties | losses | geomean |
-|---|:-:|:-:|:-:|:-:|:-:|
-| `encoding/json` | 96 | **96** | 0 | 0 | **3.72×** |
-| bytedance/sonic (`ConfigStd`) | 87 | **87** | 0 | 0 | **3.76×** |
-| bytedance/sonic (default) | 61 | **60** | 0 | 1 | **3.44×** |
-| json-iterator/go | 24 | **24** | 0 | 0 | **2.96×** |
-| segmentio/encoding | 20 | **19** | 0 | 1 | **2.01×** |
-| goccy/go-json (v2 API) | 47 | **42** | 2 | 3 | **1.56×** |
-| goccy/go-json | 108 | **92** | 9 | 7 | **1.22×** |
+| vs | cases | Linux amd64 | Linux arm64 | Apple M1 |
+|---|:-:|:-:|:-:|:-:|
+| `encoding/json` | 96 | **3.52×** 96/0/0 | **3.68×** 96/0/0 | **3.72×** 96/0/0 |
+| bytedance/sonic (`ConfigStd`) | 87 | **2.13×** 74/5/8 | **3.16×** 87/0/0 | **3.76×** 87/0/0 |
+| bytedance/sonic (default) | 61 | **2.21×** 52/2/7 | **3.12×** 60/0/1 | **3.44×** 60/0/1 |
+| json-iterator/go | 24 | **2.30×** 23/1/0 | **2.58×** 24/0/0 | **2.96×** 24/0/0 |
+| segmentio/encoding | 20 | **2.15×** 17/1/2 | **1.98×** 19/0/1 | **2.01×** 19/0/1 |
+| goccy/go-json (v2 API) | 47 | **1.58×** 45/2/0 | **1.62×** 43/2/2 | **1.56×** 42/2/3 |
+| goccy/go-json | 108 | **1.16×** 82/13/13 | **1.24×** 92/8/8 | **1.22×** 92/9/7 |
 
-**Memory** (cases that report allocations)
+**Memory** (cases that report allocations; Apple M1)
 
 | vs | cases | fewer allocs | same | more | allocs | bytes |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
@@ -199,7 +201,7 @@ The benchmark suite of [goccy/go-json](https://github.com/goccy/go-json/tree/mas
 | goccy/go-json (v2 API) | 12 | **11** | 1 | 0 | **4.57×** | **1.11×** |
 | goccy/go-json | 55 | **29** | 26 | 0 | **1.98×** | **1.26×** |
 
-A sample, with time and allocations per operation:
+A sample on Apple M1, with time and allocations per operation:
 
 | benchmark | jeson | `encoding/json` | goccy | sonic std | sonic | jsoniter |
 |---|--:|--:|--:|--:|--:|--:|
@@ -224,23 +226,26 @@ A sample, with time and allocations per operation:
 - validate and compact the output of `MarshalJSON` and raw values,
 - copy decoded strings (they point into your input buffer, so reusing that buffer changes them).
 
-jeson does all of this, because it promises `encoding/json`'s output. To compare like with like, both suites also run sonic's `ConfigStd`, which turns that work back on. Against `ConfigStd`, jeson wins **all 123 cases**, by 2.26× and 3.76× on average, with a third to a seventh of the allocations.
+jeson does all of this, because it promises `encoding/json`'s output. To compare like with like, both suites also run sonic's `ConfigStd`, which turns that work back on. On arm64, against `ConfigStd`, jeson wins **all 123 cases**, by 2.1–3.8× on average, with a third to a seventh of the allocations.
 
-Against sonic's default settings jeson still wins most cases, and loses where skipping the work matters most: multilingual text (sonic 1.6–5.6× faster), decoding into `any` (1.1–1.3×) and encoding raw values (1.25–1.6×).
+On amd64 sonic also runs AVX2 assembly. jeson is still faster on average (1.41× and 2.13× against `ConfigStd`), but sonic wins 15 of 123 cases, mostly long and multilingual strings.
+
+Against sonic's default settings jeson still wins most cases, and loses where skipping the work matters most: multilingual text, decoding into `any` and encoding raw values. On amd64, jsonbench comes out even overall (1.01×).
 
 ### Where jeson does not win
 
 Every case, not a selection:
 
-- **goccy/go-json, own suite (7 of 108):** re-encoding an indented `json.RawMessage` document (0.89×; goccy uses NEON assembly there, jeson is pure Go), a stream of OpenAI Responses events (0.88×), the Twitter binding benchmark (0.94×), Anthropic message decoding (0.95–0.96×), MediumStruct decoding (0.96×) and a linked list (0.97×).
-- **goccy/go-json v2 API (3 of 47):** decoding `time.Time` and types with their own `UnmarshalJSON`, and sorting maps of escaped strings (0.94–0.97×).
-- **segmentio/encoding (1 of 20):** encoding a lone `int` (0.87×).
+- **Long strings on amd64.** goccy/go-json (recent versions) and sonic scan strings with SIMD assembly: AVX2 on amd64, 32 bytes per instruction, where jeson's pure Go handles 8. Encoding long text, such as LLM prompts or multilingual strings, is where that shows: 0.42–0.55× against goccy/go-json and 0.62–0.95× against sonic on amd64. On arm64 jeson wins these cases. This is the price of the no-assembly rule.
+- **goccy/go-json, own suite:** 13 of 108 on amd64, 8 on Linux arm64, 7 on M1. Besides long-string encoding on amd64: re-encoding an indented `json.RawMessage` document (0.89–0.91×), skipping records in a chunked stream (0.75–0.80×), LLM response streams and messages (0.77–0.96×), MediumStruct decoding (0.87–0.96×), the Twitter binding benchmark (0.93–0.94×), a linked list (0.97×), and on amd64 a few encodes of structs, nested maps and a lone `int` (0.91–0.96×).
+- **goccy/go-json, jsonbench:** 4 of 36 on amd64 (mostly multilingual text and GeoJSON encoding, 0.46–0.97×), 1 on Linux arm64 (Twitter raw value decoding, 0.93×), none on M1.
+- **goccy/go-json v2 API (0–3 of 47):** decoding `time.Time` and types with their own `UnmarshalJSON`, and sorting maps of escaped strings (0.94–0.97×).
+- **segmentio/encoding (1–2 of 20):** encoding a lone `int` (0.87–0.91×).
 - **json-iterator (6 of 36):** encoding raw values (0.07–0.15×). jsoniter writes `json.RawMessage` as it is; `encoding/json` and jeson validate and compact it.
-- **sonic default:** see above.
+- **`encoding/json` (1 of 396):** encoding a raw medical-records document on Linux arm64 (0.89×; a tie on M1).
+- **sonic:** see above.
 - **Memory.** jeson makes the fewest allocations, but not always the fewest bytes. Decoding GeoJSON, the Go source tree and multilingual text allocates 1.2–1.8× the bytes `encoding/json` or goccy/go-json do, since jeson sizes arrays for what it has seen and copies short strings into shared blocks (sonnet, which does neither, uses the fewest bytes overall). On goccy's suite, `encoding/json` makes fewer allocations in 10 decode cases. Since Go 1.27 it caches short strings across calls, which pays off when a benchmark decodes the same document over and over.
-- **amd64:** every number here is from arm64. amd64 has not been measured yet, and sonic uses AVX2 assembly there.
-
-<sub>Measured on 20 December 2026: Apple M1 Max, macOS, Go 1.27.1. goccy/go-json v0.12.0 (jsonbench) and master <code>476d0bb</code> (its own suite); sonic v1.16.0 and v1.15.4; jsoniter v1.1.12; segmentio v0.4.1 and v0.3.4. Medians of 3 runs (jsonbench) and 2 runs (goccy suite).</sub>
+<sub>Measured on 20 December 2026. Linux runs: GitHub Actions, 4 vCPUs (AMD EPYC 7763 and Intel Xeon 6973P for amd64), Go 1.27.5, medians of 3 runs; shared runners are noisy, so single cases near 1.0× can flip between runs. Apple M1 Max: macOS, Go 1.27.1, medians of 3 runs (jsonbench) and 2 (goccy suite). goccy/go-json v0.12.0 (jsonbench) and master <code>476d0bb</code> (its own suite); sonic v1.16.0 and v1.15.4; jsoniter v1.1.12; segmentio v0.4.1 and v0.3.4.</sub>
 
 ## How it is fast
 
