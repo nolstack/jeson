@@ -1,0 +1,59 @@
+name: bench
+
+# Runs the two third-party suites the README reports, with jeson entered as a
+# participant, on Linux amd64 and arm64. Started by hand; results are kept as
+# artifacts and summarized on the run page.
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: Runs per benchmark (medians are reported)
+        default: "3"
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: ${{ matrix.suite }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [jsonbench, goccy]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Run ${{ matrix.suite }}
+        run: .github/bench/run.sh ${{ matrix.suite }} out ${{ inputs.count }}
+      - name: Summarize
+        run: |
+          {
+            echo "## ${{ matrix.suite }} on linux/${{ matrix.arch }}"
+            echo '```'
+            head -5 out/${{ matrix.suite }}.txt
+            echo
+            echo "# speed (above 1 = jeson faster)"
+            awk -f .github/bench/${{ matrix.suite }}.awk out/${{ matrix.suite }}.txt | tail -12
+            echo
+            echo "# memory (above 1 = jeson uses less)"
+            mode=gc; [ "${{ matrix.suite }}" = jsonbench ] && mode=jb
+            awk -v mode=$mode -f .github/bench/memory.awk out/${{ matrix.suite }}.txt | sort
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.suite }}-linux-${{ matrix.arch }}
+          path: out/

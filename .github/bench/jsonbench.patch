@@ -1,0 +1,38 @@
+--- a/bench_test.go
++++ b/bench_test.go
+@@ -30,6 +30,7 @@
+ 	jsonv1in2 "github.com/go-json-experiment/json/v1"
+ 	gojson "github.com/goccy/go-json"
+ 	jsoniter "github.com/json-iterator/go"
++	"github.com/nolstack/jeson"
+ 	segjson "github.com/segmentio/encoding/json"
+ 	sonnetjson "github.com/sugawarayuuta/sonnet"
+ 
+@@ -121,6 +122,13 @@
+ 	marshalWrite:  func(w io.Writer, v any) error { return gojson.NewEncoder(w).Encode(v) },
+ 	unmarshalRead: func(r io.Reader, v any) error { return gojson.NewDecoder(r).Decode(v) },
+ }, {
++	name:          "Jeson",
++	pkgPath:       "github.com/nolstack/jeson",
++	marshal:       jeson.Marshal,
++	unmarshal:     jeson.Unmarshal,
++	marshalWrite:  func(w io.Writer, v any) error { return jeson.NewEncoder(w).Encode(v) },
++	unmarshalRead: func(r io.Reader, v any) error { return jeson.NewDecoder(r).Decode(v) },
++}, {
+ 	name:          "SonicJSON",
+ 	pkgPath:       "github.com/bytedance/sonic",
+ 	marshal:       sonicjson.Marshal,
+@@ -128,6 +136,13 @@
+ 	marshalWrite:  func(w io.Writer, v any) error { return sonicenc.NewStreamEncoder(w).Encode(v) },
+ 	unmarshalRead: func(r io.Reader, v any) error { return sonicdec.NewStreamDecoder(r).Decode(v) },
+ }, {
++	name:          "SonicStd",
++	pkgPath:       "github.com/bytedance/sonic",
++	marshal:       sonicjson.ConfigStd.Marshal,
++	unmarshal:     sonicjson.ConfigStd.Unmarshal,
++	marshalWrite:  func(w io.Writer, v any) error { return sonicjson.ConfigStd.NewEncoder(w).Encode(v) },
++	unmarshalRead: func(r io.Reader, v any) error { return sonicjson.ConfigStd.NewDecoder(r).Decode(v) },
++}, {
+ 	name:          "SonnetJSON",
+ 	pkgPath:       "github.com/sugawarayuuta/sonnet",
+ 	marshal:       sonnetjson.Marshal,
